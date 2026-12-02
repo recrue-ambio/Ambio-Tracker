@@ -29,7 +29,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v11/25/2026b";
+const APP_VERSION = "v12/02/2026b";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -21312,11 +21312,12 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
     const cm = closedMonthMetrics(c, mo);
     return cm && cm.views > 0 ? cm.views : null;
   }
-  // SEM overage is CUMULATIVE across the flight — the client's media budget accrues month over month,
+  // SEM/FEE overage is CUMULATIVE across the flight — the client's media budget accrues month over month,
   // so a month that runs OVER budget can be won back by a later month that runs UNDER (Recrue only eats
-  // a SUSTAINED, flight-to-date overage, not a one-month spike). Returns the overage attributable to
-  // `mo` = the change in flight-to-date cumulative overage from the previous reported month to this one.
-  // Positive = fresh overage eating the fee; negative = recovery crediting back a prior month's overage.
+  // a SUSTAINED, flight-to-date overage, not a one-month spike). Returns this month's SHARE of the dock,
+  // allocated from the flight's CURRENT cumulative over-budget amount. ALWAYS ≥ 0 — the management fee is
+  // the ceiling on profit, so a month can only dock the fee, never add to it (not spending the client's
+  // media budget is NOT Recrue profit). A flight that tapers back under budget sheds the dock live.
   // Only months with ACTUAL reported media spend count toward the cumulative (an unreported month can
   // neither create nor mask an overage). Returns null when `mo` is outside the flight or in the future
   // (not applicable / hasn't happened) — which also keeps not-yet-started SEM out of "with spend data".
@@ -21381,31 +21382,38 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
       return budgetPerMo * semMonthCounts(activeDays);                        // monthly "$X/Mo" budget — FULL for each ≥~week flight-month (matches semBudgetForMonth)
     };
     const nextMo = (m) => { const [y, mm] = m.split("-").map(Number); const d = new Date(y, mm, 1); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`; };
-    // Walk flight months start→mo, accumulating budget+spend for REPORTED months only; capture the
-    // cumulative overage JUST BEFORE `mo` so we can return the incremental change attributable to it.
-    let cumB = 0, cumS = 0, prevCumOver = 0, moReported = false;
-    for (let m = startMo; m <= mo; m = nextMo(m)) {
-      const s = spendOf(m);
-      if (s == null) {
-        // FEE (Ambio): a prior month's media budget was still ALLOCATED even if no per-month spend is
-        // reported yet (no month-close backup exists), and the CURRENT month's lifetime spend already
-        // spans that month — so still count its BUDGET. Otherwise the whole lifetime spend gets compared
-        // against just one month's budget share → a large FALSE overage that wrongly docks the fee. SEM's
-        // monthly "$X/Mo" budgets are independent per month, so SEM still skips unreported months entirely.
-        if (isFee && m < mo) cumB += budgetOf(m);
-        continue;                                             // unreported month — no spend to add
+    // Walk flight months start→target, accumulating budget+spend for REPORTED months only. Returns the
+    // flight-to-date cumulative over-budget amount AT `target` (`over`, floored ≥0), the running PEAK
+    // overage reached on the way (`peak`), and that peak frozen JUST BEFORE `target` (`peakBefore`) — the
+    // two peaks give this month's dock share. FEE still counts an unreported prior month's BUDGET (its
+    // spend is embedded in the current lifetime figure, so skipping its budget would fabricate an overage);
+    // SEM's monthly "$X/Mo" budgets are independent, so SEM skips unreported months entirely.
+    const walkTo = (target) => {
+      let cumB = 0, cumS = 0, peak = 0, peakBefore = 0, over = 0, reported = false;
+      for (let m = startMo; m <= target; m = nextMo(m)) {
+        const s = spendOf(m);
+        if (s == null) { if (isFee && m < target) cumB += budgetOf(m); continue; }
+        if (m === target) { peakBefore = peak; reported = true; } // freeze the pre-month peak
+        cumB += budgetOf(m); cumS += s;
+        over = Math.max(0, cumS - cumB);
+        peak = Math.max(peak, over);
       }
-      if (m === mo) { prevCumOver = Math.max(0, cumS - cumB); moReported = true; }
-      cumB += budgetOf(m);
-      cumS += s;
-    }
-    if (!moReported) return 0;                                // `mo` has no media spend yet → no overage
-    // FLOORED AT 0 — the management fee is the CEILING on profit. Going over budget DOCKS the fee for the
-    // month the cumulative overage grows; getting back under simply STOPS the docking (profit returns to
-    // the full fee share = 100% margin) rather than crediting profit ABOVE the fee. the user: "it doesn't
-    // make sense to count it as profit when I overspend." Trade-off: a past month's dock is not refunded
-    // — a recovery only offsets FUTURE over-budget months (the cumulative walk above still nets them out).
-    return Math.max(0, Math.max(0, cumS - cumB) - prevCumOver);
+      return { over, peak, peakBefore, reported };
+    };
+    // The management fee is the CEILING on profit — a month can only DOCK the fee, never add to it, because
+    // the media budget is the client's pass-through money (spending LESS of it is not Recrue profit). So the
+    // dock is allocated from the flight's CURRENT cumulative over-budget amount (`cap`), by capping the
+    // running peak overage at `cap`: a flight that over-delivered early then tapered back under budget sheds
+    // the dock (cap falls, live) instead of banking it forever, AND no single month ever returns a negative
+    // dock (which would wrongly push that month's profit ABOVE the fee). This month's share = the capped
+    // running peak through `mo` minus the capped running peak just before it (≥0). Summed across the flight
+    // these shares telescope to `cap`. (FEE/SEM months aren't frozen by month-locks — see billedRevenue — so
+    // this recomputes live every render and recovery flows through without an unlock.)
+    const lastMo = (endMo < thisMonth) ? endMo : thisMonth;    // latest month the flight has reached
+    const cap  = walkTo(lastMo).over;                          // current flight-to-date over-budget amount (≥0)
+    const here = walkTo(mo);
+    if (!here.reported) return 0;                              // `mo` has no media spend yet → no overage
+    return Math.min(here.peak, cap) - Math.min(here.peakBefore, cap);
   }
   // Per-campaign per-month spend resolver — locked months take priority.
   // Returns null when no spend data exists for that month.
