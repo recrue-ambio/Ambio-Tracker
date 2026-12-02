@@ -29,7 +29,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/02/2026b";
+const APP_VERSION = "v12/02/2026c";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -3579,6 +3579,19 @@ function parseAmbioEduProposal(text){
   if(!isProposal) return { isProposal:false, drafts:[] };
   const num = s => parseFloat(String(s).replace(/[$,\s]/g,""))||0;
 
+  // Client landing-page URL — the AmbioEdu planner prints it right of each product header
+  // (e.g. "TARGETED DISPLAY  https://www.bakeru.edu/"), repeated once per product line. Collect the
+  // external URLs, drop Ambio's own site plus common doc/form hosts, and keep the one that appears most
+  // (every product row repeats the client's site). Carried onto each draft as `clientWebsite`.
+  const clientWebsite = (()=>{
+    const raw = [...t.matchAll(/\bhttps?:\/\/[^\s)>\]]+/gi)].map(m=>m[0].replace(/[.,;]+$/,""));
+    const skip = /(ambioedu|recrue|docs\.google|drive\.google|sheets\.google|forms\.gle|\bambio\b)/i;
+    const ext = raw.filter(u=>!skip.test(u));
+    if(!ext.length) return "";
+    const counts={}; ext.forEach(u=>{ counts[u]=(counts[u]||0)+1; });
+    return Object.keys(counts).sort((a,b)=> counts[b]-counts[a] || a.length-b.length)[0];
+  })();
+
   // Campaign label — the "To:" field ("Newman Fall 2026 Transfer/Pathways"), else "Media Planner for:".
   let label = (t.match(/\bTo:\s*\n+\s*([^\n]+)/i)||[])[1] || "";
   if(!label) label = (t.match(/Media\s+Planner\s+for:?\s*\n*\s*([^\n]+)/i)||[])[1] || "";
@@ -3641,7 +3654,7 @@ function parseAmbioEduProposal(text){
       mediaPartner:"AMBIO",
       campaignName:(label?label+" - ":"")+tactic,
       platform, startDate:startIso, endDate:endIso,
-      status:"off", dealType:"FEE",
+      status:"off", dealType:"FEE", clientWebsite: clientWebsite||"",
       budget: mediaV>0?mediaV.toFixed(2):"", contractValue: grossV>0?grossV.toFixed(2):"",
       goal:"", note1:"", pacingGroup: groupName||"",
       note2:[fee!=null?`Mgmt fee $${fee.toFixed(2)}`:"", imprV?`~${Math.round(imprV).toLocaleString()} impr goal`:"", extraNote||""].filter(Boolean).join(" · "),
@@ -3674,7 +3687,7 @@ function parseAmbioEduProposal(text){
     pushDraft(prod.tactic, prod.platform, media, gross, impr, "", extra);
   });
 
-  return { isProposal:true, client:label, campaignName:label, submitted:(t.match(/(\d{1,2}\/\d{1,2}\/\d{4})/)||[])[1]||"", drafts };
+  return { isProposal:true, client:label, campaignName:label, clientWebsite, submitted:(t.match(/(\d{1,2}\/\d{1,2}\/\d{4})/)||[])[1]||"", drafts };
 }
 
 // Last-resort, format-agnostic draft builder. When the structured parser finds no service blocks or
