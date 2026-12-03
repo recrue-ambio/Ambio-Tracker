@@ -29,7 +29,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/02/2026c";
+const APP_VERSION = "v12/03/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -19723,7 +19723,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       const existingMtd = snapField ? c[snapField]?.mtd : null;
       const existingBd  = existingMtd?.breakdown;
       const existingDate = existingMtd?.updatedAt;
-      const shouldRollOver = existingBd && existingBd.length && existingDate && existingDate !== stamp;
+      const shouldRollOver = existingBd && existingBd.length && existingDate && existingDate !== dataStamp;
       const priorBreakdown     = shouldRollOver ? existingBd : (existingMtd?.priorBreakdown || null);
       const priorBreakdownDate = shouldRollOver ? existingDate : (existingMtd?.priorBreakdownDate || null);
       // Build the MTD snapshot — same shape for every source. The `breakdown` array
@@ -19736,7 +19736,11 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         spend:       u.spend||null,
         cpm:         computedCpm||null,
         vcr:         u.completionRate||null,
-        updatedAt:   stamp,
+        // Stamp the snapshot with the DATA date (the picked as-of date), NOT the import clock.
+        // A backdated end-of-month drop (e.g. Nov numbers dropped in Dec) then carries the month
+        // it belongs to, so the current-month readers (via liveMtdMonth) won't phantom it into the
+        // working month on top of its real month. Mirrors the Zeus backdated-drop fix.
+        updatedAt:   dataStamp,
         // Save breakdown even when only 1 line was mapped — lets the user verify
         // the data via the dropdown and use Move/Clear if it's the wrong campaign.
         breakdown:   u.breakdown && u.breakdown.length >= 1 ? u.breakdown : null,
@@ -21251,6 +21255,16 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
   function getManualSpend(c) {
     return parseFloat(c.spend) || 0;
   }
+  // The calendar month ("YYYY-MM") the live MTD snapshot actually belongs to — its DATA date, read
+  // from the snapshot's updatedAt (now stamped with the picked as-of date, not the import clock).
+  // Lets the current-month readers ignore a reading that belongs to an EARLIER (now-closed) month —
+  // e.g. November's final numbers dropped in December — so it books only to that month's history via
+  // closedMonthMetrics(metricSeries) and never phantoms a second time into the working month. Returns
+  // null when there's no snapshot (a pure manual-entry campaign) → those stay unguarded, as before.
+  function liveMtdMonth(c) {
+    const snapDate = c.metaSnapshots?.mtd?.updatedAt ?? c.ttdSnapshots?.mtd?.updatedAt ?? c.dspSnapshots?.mtd?.updatedAt ?? c.googleSnapshots?.mtd?.updatedAt ?? c.snapSnapshots?.mtd?.updatedAt;
+    return snapDate ? seriesDateYM(snapDate) : null;
+  }
   // Has the user entered ANY spend data? (manual OR a non-zero synced MTD)
   // A synced MTD of $0 means "synced but no spend yet" — treated as pending, not zero.
   function hasSpendData(c) {
@@ -21304,7 +21318,11 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
   // Actual delivered impressions for a campaign in a month: live MTD for the current month,
   // the closed-month actuals for a past month, else null (no actuals → fall back to projection).
   function actualImprForMonth(c, mo) {
-    if (mo === thisMonth) return getActualMtdImpressions(c);
+    if (mo === thisMonth) {
+      const dm = liveMtdMonth(c);
+      if (dm && dm !== thisMonth) return null;   // live MTD belongs to another (closed) month → not this month's
+      return getActualMtdImpressions(c);
+    }
     if (mo > thisMonth) return null;
     const cm = closedMonthMetrics(c, mo);
     return cm && cm.impressions > 0 ? cm.impressions : null;
@@ -21320,7 +21338,11 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
   // Actual delivered VIEWS for a campaign in a month — the CPV counterpart to actualImprForMonth.
   // Current month = live MTD; a closed month = reset-proof backup/check-in actuals; future = null.
   function actualViewsForMonth(c, mo) {
-    if (mo === thisMonth) return getActualMtdViews(c);
+    if (mo === thisMonth) {
+      const dm = liveMtdMonth(c);
+      if (dm && dm !== thisMonth) return null;   // stale live MTD (belongs to a closed month) → not this month's
+      return getActualMtdViews(c);
+    }
     if (mo > thisMonth) return null;
     const cm = closedMonthMetrics(c, mo);
     return cm && cm.views > 0 ? cm.views : null;
@@ -21352,7 +21374,12 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
       return Math.max(0, tv - priorSum);
     }
     const a = getActualMtdSpend(c);
-    return a != null ? a : (getManualSpend(c) || null);
+    if (a != null) {
+      const dm = liveMtdMonth(c);
+      if (dm && dm !== thisMonth) return null;   // snapshot spend belongs to a closed month → not this month's
+      return a;
+    }
+    return getManualSpend(c) || null;
   }
   function semOverageForMonth(c, mo) {
     if (mo > thisMonth) return null;                          // hasn't happened yet
