@@ -29,7 +29,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/03/2026a";
+const APP_VERSION = "v12/07/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1613,6 +1613,20 @@ function flightGoalLabel(c) {
     if (total > 0) return { label:`📆 ${fmtGoal(total)} · ${md(c.startDate)}–${md(c.endDate)}`, tip:`Flight total ${fmtGoal(total)} · ${md(c.startDate)}–${md(c.endDate)}` };
   }
   return null;
+}
+
+// Short "Goal" value for the Campaigns "Goal · Pace" column and the CSV export. Ambio paces on SPEND, so a
+// spend-paced campaign shows its DOLLAR media budget ("$7.5K") — that IS its goal here — instead of a blank
+// cell; impression/view campaigns fall back to the Goal string. Mirrors pacingGoalRaw's precedence (budget
+// first for spend) so the column, the under-name flight label, and the pacing bar all agree.
+function goalOrBudgetLabel(c){
+  if(!c) return "";
+  if(pacingMetricFor(c.platform, c.dealType)==="spend"){
+    const n = parseGoalNumber(pacingGoalRaw(c));   // dollar media budget first, else the Goal number — matches flightGoalLabel
+    if(n>0){ const fmtK = v => v>=1000000?(+(v/1000000).toFixed(2))+"M":v>=1000?(+(v/1000).toFixed(v>=10000?0:1))+"K":String(Math.round(v)); return `$${fmtK(n)}`; }
+    return "";
+  }
+  return c.goal==null ? "" : String(c.goal).trim();
 }
 
 // The effective monthly pacing goal for a campaign: the explicit monthly goal from Note 1 (e.g.
@@ -27979,14 +27993,18 @@ export default function App() {
 
   const doExportCSV = () => {
     try {
-      const headers = ["Media Partner","Campaign Name","Platform","Status","Goal","Start Date","End Date","Last Checked","Monthly Flight","Impressions","CTR","CPM","Spend","Completion Rate","Note 1","Note 2","Projection URL","Folder Path","Change History"];
+      // Goal/Budget = the figure the tracker paces against (dollar media budget for spend-paced Ambio lines,
+      // else the impression/view goal) — so Jen gets a filled "goal" for every line, never a blank. Budget and
+      // Contract Value are also broken out. (Completion Rate column was previously unaligned — fixed here.)
+      const headers = ["Media Partner","Campaign Name","Platform","Deal Type","Status","Goal","Goal / Budget","Budget","Contract Value","Start Date","End Date","Last Checked","Monthly Flight","Impressions","CTR","CPM","Spend","Completion Rate","Note 1","Note 2","Projection URL","Folder Path","Change History"];
       const rows = campaigns.map(c => [
-        c.mediaPartner, c.campaignName, c.platform,
+        c.mediaPartner, c.campaignName, c.platform, c.dealType||"",
         STATUS_CFG[c.status]?.label||c.status||"",
-        c.goal, c.startDate||"", c.endDate, c.lastChecked,
+        c.goal, goalOrBudgetLabel(c), c.budget||"", c.contractValue||"",
+        c.startDate||"", c.endDate, c.lastChecked,
         c.monthlyFlight?"Yes":"No",
         c.impressions||"", c.ctr||"", c.cpm||"", c.spend||"",
-        c.note1||"", c.note2||"", c.projectionUrl||"", c.folderPath||"",
+        c.completionRate||"", c.note1||"", c.note2||"", c.projectionUrl||"", c.folderPath||"",
         (c.history||"").replace(/\n/g," | ")
       ].map(v => `"${String(v).replace(/"/g,'""')}"`));
       const csv = [headers.map(h=>`"${h}"`).join(","), ...rows.map(r=>r.join(","))].join("\n");
@@ -29537,7 +29555,7 @@ export default function App() {
                           </select>
                         </TD>
                         <TD style={{maxWidth:170}}>
-                          <span style={{color:lightMode?"#527a75":"#d1ece5",fontSize:13,display:"block",fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:160}} title={c.goal}>{c.goal}</span>
+                          {(()=>{ const gb=goalOrBudgetLabel(c); return <span style={{color:lightMode?"#527a75":"#d1ece5",fontSize:13,display:"block",fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:160}} title={gb}>{gb}</span>; })()}
                           {/* "% mo pace" now only shows when the Pacing Bar toggle is on (the user: keep the
                               Goal column just the goal by default). The full pacing bar under the campaign
                               name already appears with the same toggle, so the two stay in sync. */}
