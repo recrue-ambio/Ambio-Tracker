@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/07/2026b";
+const APP_VERSION = "v12/15/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -4914,8 +4914,11 @@ function MetricRow({ c, colSpan, onUpdate, dateRange, reminders=[], setReminders
 
           {/* ── TARGET AUDIENCE — editable; auto-filled from an IO's "Description of target audience" ── */}
           <div style={{marginBottom:12}}>
-            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>🎯 Target Audience</label>
-            <textarea value={c.targetAudience||""} onChange={e=>onUpdate({...c,targetAudience:e.target.value})} placeholder="e.g. Female A45+, health & wellness, pain management…" rows={2}
+            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>🎯 Audience Name</label>
+            <input value={c.audienceName||""} onChange={e=>onUpdate({...c,audienceName:e.target.value})} placeholder="e.g. Filipino Bakery Enthusiasts"
+              style={{width:"100%",background:_lm?"#e8f4ef":"#051312",border:`1px solid ${c.audienceName?"#e879f960":(_lm?"#c4e0d8":"#153632")}`,borderRadius:5,padding:"5px 8px",color:_lm?"#0f172a":"#e3edec",fontSize:11,fontFamily:"inherit",boxSizing:"border-box",outline:"none",marginBottom:8}}/>
+            <label style={{display:"block",fontSize:9,color:"#e879f9",textTransform:"uppercase",letterSpacing:".07em",fontWeight:700,marginBottom:4}}>📝 Audience Description</label>
+            <textarea value={c.targetAudience||""} onChange={e=>onUpdate({...c,targetAudience:e.target.value})} placeholder="e.g. Customers seeking authentic handmade Filipino breads…" rows={2}
               style={{width:"100%",background:_lm?"#e8f4ef":"#051312",border:`1px solid ${c.targetAudience?"#e879f960":(_lm?"#c4e0d8":"#153632")}`,borderRadius:5,padding:"6px 8px",color:_lm?"#0f172a":"#e3edec",fontSize:11,fontFamily:"inherit",boxSizing:"border-box",outline:"none",resize:"vertical",minHeight:38,lineHeight:1.5}}/>
           </div>
 
@@ -6371,13 +6374,18 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   style={{...iS,borderColor:f.geoTarget?(_lm?"#60a5fa60":"#00d9ff60"):(_lm?"#c4e0d8":"#274642")}}/>
               </div>
               <div>
-                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎯 Target Audience</label>
-                <textarea value={f.targetAudience||""} onChange={e=>set("targetAudience",e.target.value)} placeholder="e.g. Female A45+, health & wellness, pain management…" rows={2}
-                  style={{...iS,resize:"vertical",minHeight:38,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#c4e0d8":"#274642")}}/>
+                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎯 Audience Name</label>
+                <input type="text" value={f.audienceName||""} onChange={e=>set("audienceName",e.target.value)} placeholder="e.g. Filipino Bakery Enthusiasts"
+                  style={{...iS,borderColor:f.audienceName?"#e879f960":(_lm?"#c4e0d8":"#274642")}}/>
               </div>
               <div>
                 <label style={{display:"block",fontSize:10,color:"#a855f7",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>🎨 Last Creative Update</label>
                 <DatePicker value={f.lastCreativeUpdate||""} onChange={v=>set("lastCreativeUpdate",v)} placeholder="Pick date…"/>
+              </div>
+              <div>
+                <label style={{display:"block",fontSize:10,color:"#e879f9",marginBottom:3,textTransform:"uppercase",letterSpacing:"0.06em"}}>📝 Audience Description</label>
+                <textarea value={f.targetAudience||""} onChange={e=>set("targetAudience",e.target.value)} placeholder="e.g. Customers seeking authentic handmade Filipino breads…" rows={2}
+                  style={{...iS,resize:"vertical",minHeight:38,lineHeight:1.5,borderColor:f.targetAudience?"#e879f960":(_lm?"#c4e0d8":"#274642")}}/>
               </div>
             </div>
             <div style={{marginBottom:12}}>
