@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/15/2026c";
+const APP_VERSION = "v12/15/2026d";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -812,7 +812,7 @@ const STATUS_CFG = {
   "off":           { label:"Off",           color:"#ef4444", bg:"#1f0d0d" },
   "paused":        { label:"Paused",        color:"#f59e0b", bg:"#1c1206" },
   "close-to-goal": { label:"Close to Goal", color:"#2dd4bf", bg:"#0a1f1d" },
-  "":              { label:"Pending",       color:"#94a3b8", bg:"#121823" },
+  "":              { label:"Pending",       color:"#a855f7", bg:"#150b22" },
 };
 // A "stopped" campaign — turned off OR temporarily paused. Both are NOT-delivering states, so they're
 // grouped together (out of the active pacing list, into the Off/Paused section, off for revenue).
