@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/15/2026d";
+const APP_VERSION = "v12/17/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -29361,12 +29361,15 @@ function AppInner() {
             <table style={{width:"100%",borderCollapse:"collapse",minWidth:920}}>
               <thead>
                 <tr style={{background:lightMode?"#e8f4ef":"#061210"}}>
-                  <th style={{width:36,padding:"0 8px",borderBottom:`1px solid ${lightMode?"#b6dccf":"#182f2c"}`,textAlign:"center"}}>
-                    <DarkCheckbox
-                      checked={filtered.length>0&&filtered.every(c=>selectedIds.has(c.id))}
-                      indeterminate={filtered.some(c=>selectedIds.has(c.id))&&!filtered.every(c=>selectedIds.has(c.id))}
-                      onChange={e=>{ if(e.target.checked) setSelectedIds(new Set(filtered.map(c=>c.id))); else setSelectedIds(new Set()); }}
-                    />
+                  <th style={{width:46,padding:"0 8px",borderBottom:`1px solid ${lightMode?"#b6dccf":"#182f2c"}`,textAlign:"center",verticalAlign:"middle"}}>
+                    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:1}}>
+                      <span title={`${filtered.length} campaign${filtered.length!==1?"s":""} shown — sort by End Date to count a date`} style={{fontSize:10,fontWeight:800,color:lightMode?"#0d9488":"#2dd4bf",lineHeight:1,fontVariantNumeric:"tabular-nums",userSelect:"none"}}>{filtered.length}</span>
+                      <DarkCheckbox
+                        checked={filtered.length>0&&filtered.every(c=>selectedIds.has(c.id))}
+                        indeterminate={filtered.some(c=>selectedIds.has(c.id))&&!filtered.every(c=>selectedIds.has(c.id))}
+                        onChange={e=>{ if(e.target.checked) setSelectedIds(new Set(filtered.map(c=>c.id))); else setSelectedIds(new Set()); }}
+                      />
+                    </div>
                   </th>
                   <th style={{width:28,borderBottom:`1px solid ${lightMode?"#b6dccf":"#182f2c"}`}}/>
                   <th style={{width:36,borderBottom:`1px solid ${lightMode?"#b6dccf":"#182f2c"}`}}/>
@@ -29570,7 +29573,10 @@ function AppInner() {
                         style={{background:selectedIds.has(c.id)?(lightMode?"#dcfce7":"#002418"):dragOverId===c.id?(lightMode?"#dbeee6":"#092622"):rowBg,opacity:dragId===c.id?0.4:1,transition:"opacity .15s,background .1s"}}
                       >
                         <td style={{padding:"0 8px",borderBottom:`1px solid ${lightMode?"#c4e0d8":"#051312"}`,textAlign:"center",verticalAlign:"middle"}} onMouseDown={e=>e.stopPropagation()}>
-                          <DarkCheckbox checked={selectedIds.has(c.id)} onChange={e=>setSelectedIds(prev=>{ const n=new Set(prev); e.target.checked?n.add(c.id):n.delete(c.id); return n; })}/>
+                          <div style={{display:"flex",alignItems:"center",gap:5}}>
+                            <span style={{fontSize:9,fontWeight:600,color:lightMode?"#b6dccf":"#3a5c56",minWidth:16,textAlign:"right",userSelect:"none",fontVariantNumeric:"tabular-nums"}}>{i+1}</span>
+                            <DarkCheckbox checked={selectedIds.has(c.id)} onChange={e=>setSelectedIds(prev=>{ const n=new Set(prev); e.target.checked?n.add(c.id):n.delete(c.id); return n; })}/>
+                          </div>
                         </td>
                         <td style={{padding:"0 0 0 6px",borderBottom:`1px solid ${lightMode?"#c4e0d8":"#051312"}`,textAlign:"center",verticalAlign:"middle",width:28,cursor:"grab"}}>
                           <span style={{color:lightMode?"#b6dccf":"#183a36",fontSize:12,userSelect:"none",display:"block",lineHeight:1}}>⠿</span>
