@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/17/2026b";
+const APP_VERSION = "v12/17/2026c";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1140,6 +1140,27 @@ function acronymAgree(aName, bName){
   return acronymHit(_leadTok(ambioClientRaw(aName)), ambioClientRaw(bName))
       || acronymHit(_leadTok(ambioClientRaw(bName)), ambioClientRaw(aName));
 }
+// SEASON/TERM guard — the thing that keeps a Summer line off a Fall campaign. Extract a {season+year} key from a
+// name: parenthetical codes "(F26)" "(SU26)" "(Fall 26)", spelled-out "Fall 2026"/"Summer '26", or a bare two-
+// letter code "SU26"/"SP2026". Single-letter F/W are only honored INSIDE parens (Austin's format) — unparen'd
+// single letters are too ambiguous. Returns e.g. "FALL26" or null when no term is present.
+function termOf(name){
+  const s = String(name||"");
+  const SEASON = { fall:"FALL", fa:"FALL", f:"FALL", winter:"WINTER", wi:"WINTER", w:"WINTER", summer:"SUMMER", su:"SUMMER", spring:"SPRING", sp:"SPRING" };
+  let m = s.match(/\(\s*(fall|winter|summer|spring|fa|wi|su|sp|f|w)\s*['’]?\s*(\d{2,4})\s*\)/i)   // (F26) (SU26) (Fall 26)
+       || s.match(/\b(fall|winter|summer|spring)\s*['’]?\s*(20\d{2}|\d{2})\b/i)                    // Fall 2026 / Summer '26
+       || s.match(/\b(fa|wi|su|sp)(\d{2,4})\b/i);                                                    // SU26 / SP2026
+  if(!m) return null;
+  const seas = SEASON[m[1].toLowerCase()]; if(!seas) return null;
+  const yr = m[2].length>=4 ? m[2].slice(-2) : m[2];
+  return seas + yr;
+}
+// A hard conflict only when BOTH names name a term and the terms differ (season or year). One side silent → no
+// conflict (we can't be sure), so the guard never blocks a legit match — it only stops a cross-term mis-map.
+function termConflict(a, b){
+  const ta = termOf(a), tb = termOf(b);
+  return !!(ta && tb && ta !== tb);
+}
 // Match one Ambio TVsci (Spend/Daily) row to a tracker campaign. Client (fuzzy) + normalized tactic, with the
 // Ad-Account FULL client name as a fallback for abbreviated campaign names, PLUS an acronym pass so a file
 // that names the school by initials still scores instead of coming back empty. `cands` is already platform-
@@ -1161,6 +1182,7 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
     cands.forEach(c=>{
       const cT = ambioTactic(c.campaignName);
       if(sTactic && cT && sTactic !== cT) return;
+      if(termConflict(rawName, c.campaignName)) return;   // never cross seasons (Fall file ✗ Summer campaign)
       let s = fz(sc, ambioClient(c.campaignName));
       if(s < 0.55) return;
       if(sTactic && cT && sTactic === cT) s = Math.min(1, s + 0.12);
@@ -1181,6 +1203,7 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
       cands.forEach(c=>{
         const cT = ambioTactic(c.campaignName);
         if(sTactic && cT && sTactic !== cT) return;
+        if(termConflict(rawName, c.campaignName)) return;   // season guard applies to the initials pass too
         if(!acronymHit(target, ambioClientRaw(c.campaignName))) return;   // suffix/possessive-tolerant (MSMU ↔ Mount St. Mary's)
         let s = 0.7;
         if(subStr){ const cSub = ((ambioClientRaw(c.campaignName).match(/\(([^)]+)\)/)||[])[1]||"").toLowerCase(); s = cSub ? (0.55 + 0.4*fz(subStr, cSub)) : 0.66; }
@@ -18952,7 +18975,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     if(ambiguousMatch[i]) return true;
     const isMem = memoryMap[i]!=null && String(memoryMap[i])===String(id);
     const fileLabel = fileRows && fileRows[i] ? getCampName(fileRows[i], fileSource) : "";
-    if(isMem) return nameAgreement(fileLabel, camp.campaignName) <= 0;   // trust it unless a total mismatch
+    if(isMem) return termConflict(fileLabel, camp.campaignName) || nameAgreement(fileLabel, camp.campaignName) <= 0;  // trust it unless a season clash or total mismatch
     return true;   // a fresh (unsaved) auto-match — surface it so the spend gets confirmed + saved
   }
 
@@ -20720,6 +20743,10 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 const nameWeak = !!assigned && !!assignedCamp && (isMemory
                   ? nameAgreement(name, assignedCamp.campaignName) <= 0   // remembered → only a TOTAL mismatch (MSMU→Wayne)
                   : nameAgreement(name, assignedCamp.campaignName) < 0.45); // fresh auto-match → flag a weak name
+                // Season clash: this row's file name and the campaign it points to name DIFFERENT terms
+                // (Fall vs Summer vs Winter, or different years) — a line about to cross seasons. Shown even on
+                // a remembered mapping, since a stale cross-term mapping is exactly what we want to catch.
+                const termMismatch = !!assigned && !!assignedCamp && termConflict(name, assignedCamp.campaignName);
                 // "↪ moved here" flag: the campaign this row maps to has a saved record that a line of THIS
                 // name was reassigned onto it before (via the Pacing "move metrics" fix). Surfaced so you can
                 // confirm the mapping stuck instead of silently re-mapping to the wrong campaign each time.
@@ -20730,9 +20757,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                   <div key={i}
                     onClick={isPickTarget ? ()=>{ assignRow(i, String(leftPickCampId)); setLeftPickCampId(null); } : undefined}
                     style={{borderBottom:`1px solid ${_lm?"#e2f0ea":"#081312"}`,
-                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):(isLowConf||nameWeak)?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
+                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):termMismatch?(_lm?"#fef2f2":"#1a0606"):(isLowConf||nameWeak)?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
                       cursor:isPickTarget?"pointer":"default",
-                      outline:isPickTarget?"1px solid #f59e0b40":(isLowConf||nameWeak)?"1px solid #f59e0b20":"none"}}>
+                      outline:isPickTarget?"1px solid #f59e0b40":termMismatch?"1px solid #ef444455":(isLowConf||nameWeak)?"1px solid #f59e0b20":"none"}}>
                     <div style={{display:"flex",alignItems:"center",gap:6,padding:"6px 20px 6px 10px"}}>
                       <div style={{flex:1,minWidth:0}}>
                         <div style={{display:"flex",alignItems:"center",gap:4}}>
@@ -20752,7 +20779,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                               {Math.round(rowConf*100)}%
                             </span>
                           )}
-                          {isMemory&&!nameWeak&&(
+                          {isMemory&&!nameWeak&&!termMismatch&&(
                             <span title="Remembered from a previous session"
                               style={{fontSize:9,color:"#b6cfcc",flexShrink:0}}>✓</span>
                           )}
@@ -20764,7 +20791,11 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                             <span title={`"${ambiguousMatch[i].base}" runs ${ambiguousMatch[i].count} separate programs (e.g. Undergrad vs Graduate) — make sure this landed on the right one (${ambiguousMatch[i].program}), not another.`}
                               style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ confirm program ({ambiguousMatch[i].count})</span>
                           )}
-                          {nameWeak&&!isLowConf&&!ambiguousMatch[i]&&(
+                          {termMismatch&&(
+                            <span title={`SEASON CLASH — the file row "${name}" (${termOf(name)}) is pointing at "${assignedCamp.campaignName}" (${termOf(assignedCamp.campaignName)}). That's a different term. Re-point it to the matching-season campaign before applying, or this spend lands on the wrong flight.`}
+                              style={{fontSize:9,fontWeight:800,color:"#fff",background:_lm?"#dc2626":"#b91c1c",border:`1px solid ${_lm?"#dc2626":"#ef4444"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ {termOf(name)} vs {termOf(assignedCamp.campaignName)}</span>
+                          )}
+                          {nameWeak&&!termMismatch&&!isLowConf&&!ambiguousMatch[i]&&(
                             <span title={`The file name "${name}" doesn't look like "${assignedCamp.campaignName}" — this mapping may be wrong (even if remembered). Verify before applying.`}
                               style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ verify name</span>
                           )}
