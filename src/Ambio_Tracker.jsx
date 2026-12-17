@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/17/2026a";
+const APP_VERSION = "v12/17/2026b";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1114,6 +1114,32 @@ function acronymOf(name){
   return { a: words.map(w=>w[0]).join("").toUpperCase(),
            b: words.filter(w=>!stop.has(w.toLowerCase())).map(w=>w[0]).join("").toUpperCase() };
 }
+// The leading client token of a name, alpha-only + UPPER, cut at the first " - "/" – "/"(". "MSMU (W26) - Video
+// RT" → "MSMU". Used to test whether a file names a school by INITIALS.
+function _leadTok(s){ return String(s||"").split(/\s*[-–(]/)[0].replace(/[^A-Za-z]/g,"").toUpperCase(); }
+// Does the short literal `lit` (e.g. "MSMU" lifted from a file name) read as the INITIALS of client `fullRaw`
+// (e.g. "Mount St. Mary's")? Tolerates a possessive 's (Mary's → Mary, no stray S), stop-words (of/the/and),
+// and a trailing INSTITUTION initial — the file's "MSMU" carries the U for University that the tracker name
+// "Mount St. Mary's" omits. Austin: "MSMU (W26) - Video RT" was mis-matched to Wayne State because MSMU ≠ MSMS.
+function acronymHit(lit, fullRaw){
+  const L = String(lit||"").replace(/[^A-Za-z]/g,"").toUpperCase();
+  if(L.length<2 || L.length>6) return false;
+  const base = String(fullRaw||"").replace(/\([^)]*\)/g," ").replace(/'s\b/gi," ").replace(/[^A-Za-z\s]/g," ");
+  const words = base.split(/\s+/).filter(Boolean);
+  const stop = new Set(["of","the","and","at","for","a","an","in","on","to"]);
+  const all = words.map(w=>w[0]).join("").toUpperCase();
+  const sig = words.filter(w=>!stop.has(w.toLowerCase())).map(w=>w[0]).join("").toUpperCase();
+  const cand = new Set([all, sig]);
+  [all,sig].forEach(x=>{ if(x.length>=3) cand.add(x.replace(/[UCSI]$/,"")); }); // drop a trailing Univ/College/School/Inst initial
+  const Lstrip = L.replace(/[UCSI]$/,"");
+  return cand.has(L) || (Lstrip.length>=2 && cand.has(Lstrip));
+}
+// Symmetric: do the two client names agree by initials (either side spelled out)? Uses ambioClientRaw to strip
+// the tactic suffix so only the SCHOOL part is compared.
+function acronymAgree(aName, bName){
+  return acronymHit(_leadTok(ambioClientRaw(aName)), ambioClientRaw(bName))
+      || acronymHit(_leadTok(ambioClientRaw(bName)), ambioClientRaw(aName));
+}
 // Match one Ambio TVsci (Spend/Daily) row to a tracker campaign. Client (fuzzy) + normalized tactic, with the
 // Ad-Account FULL client name as a fallback for abbreviated campaign names, PLUS an acronym pass so a file
 // that names the school by initials still scores instead of coming back empty. `cands` is already platform-
@@ -1155,8 +1181,7 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
       cands.forEach(c=>{
         const cT = ambioTactic(c.campaignName);
         if(sTactic && cT && sTactic !== cT) return;
-        const ac = acronymOf(ambioClientRaw(c.campaignName));
-        if(ac.a!==target && ac.b!==target) return;
+        if(!acronymHit(target, ambioClientRaw(c.campaignName))) return;   // suffix/possessive-tolerant (MSMU ↔ Mount St. Mary's)
         let s = 0.7;
         if(subStr){ const cSub = ((ambioClientRaw(c.campaignName).match(/\(([^)]+)\)/)||[])[1]||"").toLowerCase(); s = cSub ? (0.55 + 0.4*fz(subStr, cSub)) : 0.66; }
         if(s > bSc){ bSc=s; bId=String(c.id); }
@@ -10643,9 +10668,54 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // Drives (a) the group-aware Trouble suppression below and (b) the 💲 Spend group HEADER, so the header
   // shows the TRUE pooled pacing even under the Trouble filter (Austin: with the flag on, the group header
   // was recomputing from only the one visible behind line — e.g. showing 12.2% instead of the real 31.5%).
+  // ── Premium TVsci auto-join (Austin) ───────────────────────────────────────────────────────────────
+  // A Premium Retargeting line (PVRT) is imported WITHOUT a pacingGroup, so it sat as a standalone row next to
+  // its "<Campaign> – PTV" pool. Fold any UNGROUPED TVsci-family line into the pool whose BASE name matches
+  // (group name minus its " – PTV" suffix === the line's base), so Premium rolls into the same group and its
+  // budget/spend add to the pooled goal. Matched by campaign BASE name — NOT media partner, since every Ambio
+  // line shares the one "AMBIO" partner. effGroup() returns the pacingGroup a line belongs to, real or folded.
+  // base = the campaign name up to its first " - " / " – " (drops the tactic suffix), lowercased. The GROUP
+  // name itself can't be trusted here (e.g. "Binghamton Winter 26 App Push – PTV" vs the line "Binghamton OOS
+  // (W26) - CTV/OTT"), so Premium is matched to a SIBLING LINE's base, not the group's.
+  const _ptvBaseOf = (s)=> String(s||"").split(/\s[–-]\s/)[0].trim().toLowerCase();
+  const _ptvLabelOf = (s)=>{ const b=String(s||"").split(/\s[–-]\s/)[0].trim(); return b ? b+" – PTV" : ""; };
+  // ── Group-name collision guard (Austin: Wayne State) ────────────────────────────────────────────────
+  // Two DISTINCT campaigns can carry the IDENTICAL pacingGroup string. "Wayne State University (UG W26)"'s
+  // lines were tagged "Wayne State University – PTV" (the ORIGINAL campaign's group), so the new cohort got
+  // pooled into the old one — wrong flight, and its spend wasn't synced so the pool read $0. Rule: a line
+  // belongs to its explicit group UNLESS (a) the group name matches a DIFFERENT campaign's base (some member's
+  // base === the group's own base-label) AND (b) this line's base is NOT that one — then it's mis-tagged and
+  // gets its own "<base> – PTV" group. If NO member matches the group's base-label, the name is a deliberate
+  // custom pool (e.g. "Alvernia Graduate Fall 2026 – PTV" pooling Grad & Adult + Doctoral) → leave intact.
+  const pgBaseMap = React.useMemo(()=>{
+    const owns = new Set();   // explicit groups whose name reflects a real member campaign base
+    (campaigns||[]).forEach(c=>{ const g=(c.pacingGroup||"").trim(); if(!g) return;
+      if(_ptvBaseOf(c.campaignName)===_ptvBaseOf(g)) owns.add(g);
+    });
+    const m={}, bad=new Set();   // campaign base → the group its GROUPED lines resolve to (post-split)
+    (campaigns||[]).forEach(c=>{ const g=(c.pacingGroup||"").trim(); if(!g) return;
+      const base=_ptvBaseOf(c.campaignName); if(!base) return;
+      const eff = (owns.has(g) && base!==_ptvBaseOf(g)) ? _ptvLabelOf(c.campaignName) : g;
+      if(base in m){ if(m[base]!==eff) bad.add(base); } else m[base]=eff;
+    });
+    bad.forEach(b=>delete m[b]);
+    return {map:m, owns};
+  }, [campaigns]);
+  const TVSCI_SPEND_FAMILY = React.useMemo(()=>new Set(["PTV","DRT","VRT","PVRT","CTV","OTT","OTTD"]),[]);
+  const effGroup = React.useCallback((c)=>{
+    const g=(c&&c.pacingGroup||"").trim();
+    if(g){   // mis-tagged into another campaign's group? give it its own
+      if(pgBaseMap.owns.has(g) && _ptvBaseOf(c.campaignName)!==_ptvBaseOf(g)) return _ptvLabelOf(c.campaignName);
+      return g;
+    }
+    if(c && TVSCI_SPEND_FAMILY.has(c.platform)){   // ungrouped Premium folds into its base's (post-split) group
+      const base=_ptvBaseOf(c.campaignName); if(base && pgBaseMap.map[base]) return pgBaseMap.map[base];
+    }
+    return "";
+  }, [pgBaseMap, TVSCI_SPEND_FAMILY]);
   const groupStats = React.useMemo(()=>{
     const gm = {};
-    (campaigns||[]).forEach(c=>{ const g=(c.pacingGroup||"").trim(); if(!g) return;
+    (campaigns||[]).forEach(c=>{ const g=effGroup(c); if(!g) return;
       if(pacingMetricFor(c.platform,c.dealType)!=="spend") return;   // groups are the TVsci spend pools
       const del=parseFloat(c.tvsciLifetimeSpend)||0, goal=parseGoalNumber(pacingGoalRaw(c))||0;
       const u = gm[g] || (gm[g]={del:0,bud:0,goal:0,dailyBud:0,yest:0,starts:[],ends:[],plat:c.platform,deal:c.dealType,total:0,behind:0,offN:0});
@@ -10670,7 +10740,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                  dailyBud:u.dailyBud, yest:u.yest, allOff:u.total>0&&u.offN===u.total };
     });
     return out;
-  }, [campaigns]);
+  }, [campaigns, effGroup]);
   const groupHealthy = React.useMemo(()=>{ const o={}; Object.entries(groupStats).forEach(([g,s])=>o[g]=s.healthy); return o; }, [groupStats]);
   // Adam's "I looked at this" marker (Austin): a per-row manual-review stamp so a CM can track which pacing
   // lines they've already eyeballed. Kept in localStorage — per-user working state, NOT on the campaign object,
@@ -10792,7 +10862,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     // freely between the pool's lines), so drop its own pacing/budget flags — the pool covers it. If the group
     // itself is behind/over, the member flags stay so the trouble is still surfaced. Line-level issues
     // (not-spending / dark / stale / CTR / CPM / freq / rate) are NOT suppressed — those are real per line.
-    { const _grp = (c.pacingGroup||"").trim();
+    { const _grp = effGroup(c);
       if(_grp && groupHealthy[_grp]){
         for(const k of ["pace","capped","overspend","goalhit","endsoon"]){ const i=out.indexOf(k); if(i>=0) out.splice(i,1); }
       } }
@@ -13314,11 +13384,11 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           // Outreach + Display RT + Video RT rolls up to one goal; Premium RT stays a standalone row.)
           // Grouping applies in BOTH the 💲 Spend view and the 📊 Metrics → ✈ Flights view (both go through
           // renderLifetime). The group header adapts its columns to the view's grid (spend vs full metrics).
-          const anyGroup = rows.some(r => (r.c.pacingGroup||"").trim());
+          const anyGroup = rows.some(r => effGroup(r.c));
           if (anyGroup) {
             const gmap = {}, units = [];
             rows.forEach(r => {
-              const g = (r.c.pacingGroup||"").trim();
+              const g = effGroup(r.c);
               if (g) { if(!gmap[g]){ gmap[g]={type:"group",key:g,members:[]}; units.push(gmap[g]); } gmap[g].members.push(r); }
               else units.push({ type:"single", key:String(r.c.id), row:r });
             });
@@ -13427,7 +13497,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                       Acts on ALL campaigns sharing this pacing group (by name), not just the visible rows, so a
                       member hidden by a filter is still paused/activated. */}
                   <div style={{display:"flex",justifyContent:"flex-end"}}>
-                    {(()=>{ const inGroup=c=>(c.pacingGroup||"").trim()===u.key;
+                    {(()=>{ const inGroup=c=>effGroup(c)===u.key;
                       const anyActive=(campaigns||[]).some(c=>inGroup(c)&&(c.status||"active")==="active");
                       return anyActive
                         ? <button onClick={()=>{ (campaigns||[]).forEach(c=>{ if(inGroup(c)&&(c.status||"active")==="active") onSetStatus(c.id,"off"); }); }}
@@ -17691,7 +17761,7 @@ function CampaignPicker({ value, options, searchOptions, archivedIds, onPick, on
   );
 }
 
-function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampaigns, onClose, autoLoadFile=null, onAutoLoadConsumed=()=>{} }) {
+function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampaigns, onClose, autoLoadFile=null, onAutoLoadConsumed=()=>{}, autoReviewOnly=false }) {
   // autoLoadFile: a File handed in by the email-inbox flow — processed once through the normal drop
   // handler (so it goes through the same review/apply gate), then reported consumed to the parent.
   // Always use ALL campaigns as the matching pool — never restrict by the dashboard's current platform/search filter
@@ -17790,6 +17860,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // need to re-check means scrolling the lot. Matches the file's row name AND the campaign it's
   // mapped to, so "holy redeemer" finds the row whichever side you remember it by.
   const [rowSearch,    setRowSearch]    = React.useState("");
+  const [reviewOnly,   setReviewOnly]   = React.useState(false);  // show ONLY rows that still need a human look (unmapped / fuzzy / weak-name / unsaved), hiding settled remembered matches
   // Email-inbox auto-load: run the handed-in File through the normal drop handler exactly once, then
   // tell the parent it's consumed (so it drops from the pending list). The user still reviews + applies.
   const _autoLoadedRef = React.useRef(null);
@@ -17797,6 +17868,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     if (autoLoadFile && _autoLoadedRef.current !== autoLoadFile) {
       _autoLoadedRef.current = autoLoadFile;
       handleFileDrop(autoLoadFile);
+      if(autoReviewOnly) setReviewOnly(true);   // "Map them" banner → open straight to the rows that need a look
       onAutoLoadConsumed();
     }
   }, [autoLoadFile]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -18854,6 +18926,34 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     const bW=new Set(b.split(/[\s\(\)\-]+/).filter(w=>w.length>2&&!stop.has(w)));
     const overlap=[...aW].filter(w=>bW.has(w)).length;
     return overlap/Math.max(aW.size,bW.size,1);
+  }
+
+  // How well a FILE row label agrees with the campaign it's mapped to. A clean INITIALS match
+  // (MSMU ↔ Mount St. Mary's) counts as a full 1, so legit acronym mappings never read as "weak"; otherwise
+  // falls back to fuzzy client-name overlap. Drives the "⚠ verify name" flag that catches a mis-SAVED mapping.
+  function nameAgreement(fileLabel, campName){
+    if(!fileLabel || !campName) return 1;
+    if(acronymAgree(fileLabel, campName)) return 1;
+    return fuzzyScore(ambioClient(fileLabel), ambioClient(campName));
+  }
+  // A row still needs a human look when it's unmapped, a fuzzy/low-confidence auto-match, program-ambiguous,
+  // OR mapped-but-not-yet-saved from a prior session (a fresh auto-match — the same rows the "unmapped spend"
+  // banner counts). A REMEMBERED mapping is a decision the user already made, so it's trusted and hidden —
+  // EXCEPT when its name and the campaign's share NOTHING at all (zero overlap, no initials match), which only
+  // happens on a truly mis-saved mapping like MSMU→Wayne State. (Using <0.45 here wrongly flagged dozens of
+  // legit remembered mappings whose file name just reads differently — Austin's "Needs review (40)" vs 3.)
+  function rowNeedsReview(i){
+    const id = mapping[i];
+    if(!id) return true;
+    const camp = fullPool.find(x=>String(x.id)===String(id));
+    if(!camp) return true;
+    const conf = matchConf[i];
+    if(conf!==undefined && conf<1.0) return true;
+    if(ambiguousMatch[i]) return true;
+    const isMem = memoryMap[i]!=null && String(memoryMap[i])===String(id);
+    const fileLabel = fileRows && fileRows[i] ? getCampName(fileRows[i], fileSource) : "";
+    if(isMem) return nameAgreement(fileLabel, camp.campaignName) <= 0;   // trust it unless a total mismatch
+    return true;   // a fresh (unsaved) auto-match — surface it so the spend gets confirmed + saved
   }
 
   function buildAutoMapping(rows, source, camps){
@@ -20538,6 +20638,8 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 const cn = cid ? ((fullPool.find(x=>String(x.id)===String(cid))||{}).campaignName||"").toLowerCase() : "";
                 return n.includes(q) || cn.includes(q);
               }).length;
+              // How many rows still want a human look — drives the ⚠ Needs-review toggle's count.
+              const needN = fileRows.filter((row,i)=> !isIgnoredName(getCampName(row,fileSource)) && rowNeedsReview(i)).length;
               return (
                 <div style={{display:"flex",alignItems:"center",gap:7,marginBottom:6}}>
                   <input
@@ -20556,6 +20658,16 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                         style={{background:"none",border:"none",color:_lm?"#789e99":"#bfe3da",fontSize:13,cursor:"pointer",padding:"0 2px",lineHeight:1}}>×</button>
                     </>
                   )}
+                  {/* ⚠ Needs-review filter — hide the settled/remembered rows so only the handful that still need
+                      a look (unmapped · fuzzy · weak-name · unsaved) remain. */}
+                  <button onClick={()=>setReviewOnly(v=>!v)}
+                    title={reviewOnly ? "Showing only rows that need review — click to show all rows" : "Show only rows that still need a look (unmapped, fuzzy, weak-name, or not yet saved) — hides settled remembered matches"}
+                    style={{whiteSpace:"nowrap",flexShrink:0,cursor:"pointer",borderRadius:6,padding:"5px 10px",fontSize:11,fontWeight:700,
+                      background:reviewOnly?(_lm?"#fef3c7":"#2a1c00"):(_lm?"#eef6f3":"#0b2522"),
+                      border:`1px solid ${reviewOnly?"#f59e0b":(_lm?"#b6dccf":"#182f2c")}`,
+                      color:reviewOnly?(_lm?"#92400e":"#fbbf24"):(_lm?"#789e99":"#8fbfb6")}}>
+                    ⚠ Needs review{needN?` (${needN})`:""}
+                  </button>
                 </div>
               );
             })()}
@@ -20572,6 +20684,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 const m=extractMetrics(row,fileSource);
                 const name=getCampName(row,fileSource);
                 if(isIgnoredName(name)) return null;   // hidden — managed in the "🚫 Ignored" list up top
+                if(reviewOnly && !rowNeedsReview(i)) return null;   // ⚠ Needs-review filter hides settled rows
                 // Row search — match the file's name OR the campaign it's mapped to.
                 if(rowSearch.trim()){
                   const q = rowSearch.trim().toLowerCase();
@@ -20601,6 +20714,12 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 // changes / fuzzy auto-matches never qualify — so the check is a trustworthy signal that
                 // this exact line→campaign mapping was confirmed in a previous check-in.
                 const isMemory  = !!assigned && memoryMap[i] != null && String(memoryMap[i]) === String(assigned);
+                // Weak-name guard: the file row barely resembles the campaign it points to (and it's not an
+                // initials match). Flags a WRONG mapping even when it was remembered — e.g. MSMU→Wayne State,
+                // which otherwise sits as a clean ✓ with no %. Only when there's no low-conf/program flag already.
+                const nameWeak = !!assigned && !!assignedCamp && (isMemory
+                  ? nameAgreement(name, assignedCamp.campaignName) <= 0   // remembered → only a TOTAL mismatch (MSMU→Wayne)
+                  : nameAgreement(name, assignedCamp.campaignName) < 0.45); // fresh auto-match → flag a weak name
                 // "↪ moved here" flag: the campaign this row maps to has a saved record that a line of THIS
                 // name was reassigned onto it before (via the Pacing "move metrics" fix). Surfaced so you can
                 // confirm the mapping stuck instead of silently re-mapping to the wrong campaign each time.
@@ -20611,9 +20730,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                   <div key={i}
                     onClick={isPickTarget ? ()=>{ assignRow(i, String(leftPickCampId)); setLeftPickCampId(null); } : undefined}
                     style={{borderBottom:`1px solid ${_lm?"#e2f0ea":"#081312"}`,
-                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):isLowConf?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
+                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):(isLowConf||nameWeak)?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
                       cursor:isPickTarget?"pointer":"default",
-                      outline:isPickTarget?"1px solid #f59e0b40":isLowConf?"1px solid #f59e0b20":"none"}}>
+                      outline:isPickTarget?"1px solid #f59e0b40":(isLowConf||nameWeak)?"1px solid #f59e0b20":"none"}}>
                     <div style={{display:"flex",alignItems:"center",gap:6,padding:"6px 20px 6px 10px"}}>
                       <div style={{flex:1,minWidth:0}}>
                         <div style={{display:"flex",alignItems:"center",gap:4}}>
@@ -20633,7 +20752,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                               {Math.round(rowConf*100)}%
                             </span>
                           )}
-                          {isMemory&&(
+                          {isMemory&&!nameWeak&&(
                             <span title="Remembered from a previous session"
                               style={{fontSize:9,color:"#b6cfcc",flexShrink:0}}>✓</span>
                           )}
@@ -20644,6 +20763,10 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                           {ambiguousMatch[i]&&(
                             <span title={`"${ambiguousMatch[i].base}" runs ${ambiguousMatch[i].count} separate programs (e.g. Undergrad vs Graduate) — make sure this landed on the right one (${ambiguousMatch[i].program}), not another.`}
                               style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ confirm program ({ambiguousMatch[i].count})</span>
+                          )}
+                          {nameWeak&&!isLowConf&&!ambiguousMatch[i]&&(
+                            <span title={`The file name "${name}" doesn't look like "${assignedCamp.campaignName}" — this mapping may be wrong (even if remembered). Verify before applying.`}
+                              style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ verify name</span>
                           )}
                         </div>
                         <div style={{fontSize:9,color:_lm?"#97bab6":"#8fbfb6",marginTop:1,display:"flex",gap:8}}>
@@ -28882,7 +29005,7 @@ function AppInner() {
             quickCheckIn={quickCheckIn}
             onToggleQuickCheckIn={()=>setQuickCheckIn(v=>!v)}
             unmappedSpend={tvsciUnmapped} onMapUnmapped={mapUnmappedSpend}
-            quickCheckInPanel={quickCheckIn ? <QuickCheckInPanel campaigns={campaigns} archive={archive} setArchive={setArchive} filtered={filtered} setCampaigns={setCampaigns} onClose={()=>{setQuickCheckIn(false);setTvsciMapFile(null);}} autoLoadFile={pendingCheckinFile || tvsciMapFile} onAutoLoadConsumed={()=>{ if(tvsciMapFile) setTvsciMapFile(null); else consumePendingCheckin(); }}/> : null}
+            quickCheckInPanel={quickCheckIn ? <QuickCheckInPanel campaigns={campaigns} archive={archive} setArchive={setArchive} filtered={filtered} setCampaigns={setCampaigns} onClose={()=>{setQuickCheckIn(false);setTvsciMapFile(null);}} autoLoadFile={pendingCheckinFile || tvsciMapFile} autoReviewOnly={!!tvsciMapFile} onAutoLoadConsumed={()=>{ if(tvsciMapFile) setTvsciMapFile(null); else consumePendingCheckin(); }}/> : null}
             onActivate={(id)=>setCampaigns(cs=>cs.map(c=>c.id===id?{...c,status:"active"}:c))}
             onMarkReviewed={(id)=>setCampaigns(cs=>cs.map(c=>c.id===id?{...c,lastChecked:getToday()}:c))}
             onUnmapTvsciLine={(campId, csvName)=>{
