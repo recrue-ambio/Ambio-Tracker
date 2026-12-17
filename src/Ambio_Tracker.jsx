@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/17/2026c";
+const APP_VERSION = "v12/17/2026d";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1140,6 +1140,32 @@ function acronymAgree(aName, bName){
   return acronymHit(_leadTok(ambioClientRaw(aName)), ambioClientRaw(bName))
       || acronymHit(_leadTok(ambioClientRaw(bName)), ambioClientRaw(aName));
 }
+// STRICT same-school test, used ONLY to decide whether a PAUSED sheet line belongs to a campaign you run.
+// The ordinary fuzzy is deliberately loose (it has a human reviewing it), but here a loose score silently
+// ADDS rows to the list, and a substring is enough to fool it: "USI" scores against "Purdue B-USI-ness",
+// "Florida A&M" against "University of Florida", "Towson University" against "Wayne State University".
+// So we demand real agreement: the significant words match exactly, or one name's words are all contained
+// in the other's as WHOLE WORDS (and it has 2+ of them, so a lone shared "Florida" can't qualify), or the
+// two agree by initials (UF ↔ University of Florida, MSMU ↔ Mount St. Mary's). Conservative on purpose: a
+// miss just means that line still needs activating in TVsci, while a false pass puts a stranger's school
+// in your review list.
+function sameSchoolStrict(aName, bName){
+  const toks = s => String(s||"")
+    .replace(/\([^)]*\)/g," ")        // drop (F26)/(Tippie)-style tags before comparing
+    .replace(/&/g," and ")
+    .replace(/'s\b/gi," ")
+    .replace(/[^A-Za-z0-9\s]/g," ")
+    .toLowerCase().split(/\s+/).filter(Boolean);
+  const stop = new Set(["of","the","and","at","for","a","an","in","on","to","university","college","school","univ"]);
+  const A = toks(ambioClientRaw(aName)).filter(w=>!stop.has(w));
+  const B = toks(ambioClientRaw(bName)).filter(w=>!stop.has(w));
+  if(A.length && B.length){
+    if(A.length===B.length && A.every(w=>B.includes(w))) return true;            // same significant words
+    const [short,long] = A.length<=B.length ? [A,B] : [B,A];
+    if(short.length>=2 && short.every(w=>long.includes(w))) return true;          // whole-word containment
+  }
+  return acronymAgree(aName,bName);                                              // initials either way
+}
 // SEASON/TERM guard — the thing that keeps a Summer line off a Fall campaign. Extract a {season+year} key from a
 // name: parenthetical codes "(F26)" "(SU26)" "(Fall 26)", spelled-out "Fall 2026"/"Summer '26", or a bare two-
 // letter code "SU26"/"SP2026". Single-letter F/W are only honored INSIDE parens (Austin's format) — unparen'd
@@ -1170,6 +1196,7 @@ function termConflict(a, b){
 function matchTVsciRow(rawName, accountRaw, cands, fz){
   const sClient = ambioClient(rawName);
   const sTactic = ambioTactic(rawName);
+  const sTerm   = termOf(rawName);   // the row's (W26)/(F26) season tag — the strongest disambiguator for seasonal edu lines
   const sAccount = ambioClient(String(accountRaw||"").replace(/^(ambio|amb|recrue)[_\s\-]+/i,""));
   const subTokens = (String(rawName).match(/\(([^)]+)\)/g) || [])
     .map(p=>p.replace(/[()]/g,"").trim())
@@ -1186,11 +1213,37 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
       let s = fz(sc, ambioClient(c.campaignName));
       if(s < 0.55) return;
       if(sTactic && cT && sTactic === cT) s = Math.min(1, s + 0.12);
+      if(sTerm && termOf(c.campaignName)===sTerm) s = Math.min(1, s + 0.2);   // exact (W26/F26) term match wins
+      if(c.archivedDate) s -= 0.1;                                            // prefer an active twin over a just-archived one
       if(s > bSc){ bSc=s; bId=String(c.id); ti=false; }
       else if(s===bSc && String(c.id)!==bId){ ti=true; }
     });
     return {bId,bSc,ti};
   };
+  // TERM PRIORITY (Austin) — for seasonal edu lines the (W26)/(F26) tag is the STRONGEST signal, stronger than a
+  // fuzzy/acronym name hit. If the row carries a term, first try to land it on a candidate that shares the SAME
+  // tactic AND the SAME exact term, preferring an ACTIVE campaign over a just-archived one. This stops a
+  // "MSMU (W26)" row landing on the just-archived "Mount St Marys University" (F26-era) whose name happens to
+  // contain the full acronym / client substring, while the right active "Mount St. Mary's (W26)" scored LOWER
+  // (its "Mary's" apostrophe breaks the fuzzy). A light name/acronym plausibility gate keeps it from force-
+  // matching an unrelated same-term client; when no same-term candidate exists it falls through unchanged.
+  if(sTerm){
+    const lead = _leadTok(rawName);
+    const stripParen = x => String(x||"").replace(/\([^)]*\)/g," ");    // drop the (W26) code so the term itself can't inflate the fuzzy
+    const gClient = ambioClient(stripParen(rawName));                   // the file row's CLIENT, term code removed
+    let bId="", bSc=-1, bArch=true;
+    cands.forEach(c=>{
+      const cT = ambioTactic(c.campaignName);
+      if(sTactic && cT && sTactic !== cT) return;
+      if(termOf(c.campaignName) !== sTerm) return;                       // must share the exact season+year
+      const cClient = ambioClient(stripParen(c.campaignName));
+      const s = Math.max(fz(gClient, cClient), sAccountPlus ? fz(sAccountPlus, cClient) : 0);
+      if(!(s >= 0.34 || acronymHit(lead, ambioClientRaw(c.campaignName)))) return;   // plausible same-client (a shared "w26" alone can't pass)
+      const isArch = !!c.archivedDate;
+      if( (bArch && !isArch) || (bArch===isArch && s>bSc) ){ bArch=isArch; bSc=s; bId=String(c.id); }   // active wins; else best fuzzy
+    });
+    if(bId) return { id:bId, conf: 0.8 };   // confident same-term match, still surfaced for review
+  }
   let r = {bId:"",bSc:0,ti:false};
   if(sClient){ r = scorePass(sClient); if(r.bSc<0.6 && sAccountPlus && sAccountPlus!==sClient){ const r2=scorePass(sAccountPlus); if(r2.bSc>r.bSc) r=r2; } }
   if(r.bSc < 0.6){   // weak name match → try initials
@@ -1207,6 +1260,8 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
         if(!acronymHit(target, ambioClientRaw(c.campaignName))) return;   // suffix/possessive-tolerant (MSMU ↔ Mount St. Mary's)
         let s = 0.7;
         if(subStr){ const cSub = ((ambioClientRaw(c.campaignName).match(/\(([^)]+)\)/)||[])[1]||"").toLowerCase(); s = cSub ? (0.55 + 0.4*fz(subStr, cSub)) : 0.66; }
+        if(sTerm && termOf(c.campaignName)===sTerm) s += 0.2;   // the (W26)/(F26) tag disambiguates active-vs-archived twins
+        if(c.archivedDate) s -= 0.1;                            // active beats a just-archived same-acronym twin (MSMU→active W26, not archived F26)
         if(s > bSc){ bSc=s; bId=String(c.id); }
       });
       if(bId && bSc > r.bSc){ r = { bId, bSc:Math.min(0.85,bSc), ti:false }; }
@@ -17934,23 +17989,39 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     });
     return out;
   }
-  function computeRowOrder(rows, mp, conf, mem){
+  function computeRowOrder(rows, mp, conf, mem, src){
     if(!Array.isArray(rows)) return null;
+    const _src = src || fileSource;
     // Needs-attention first: the rows a human still has to deal with float to the TOP so they're never
     // buried under a long list of already-settled matches (Austin: the unmapped ones were landing at the
     // very bottom). Order = unmapped → fuzzy/low-confidence → settled (remembered / exact / manual).
     const tier = (i)=>{
       const a = mp[i];
-      if(!a) return 0;                                            // unmapped → top (nothing lands until you map it)
+      if(!a) return 1;                                            // unmapped → near top (nothing lands until you map it)
+      // FLAGGED rows rank ABOVE everything, even remembered/100% ones. A ⚠ season clash (a SU26 line sitting
+      // on a FALL26 campaign) or a name that shares nothing with its campaign (MSMU→Wayne State) is a mapping
+      // that's actively routing spend to the WRONG campaign — more urgent than an unmapped row, which merely
+      // shows $0. These were sinking to the bottom with the settled rows because the tier only looked at
+      // unmapped + low-confidence (Austin: "why don't the ones I need to review show up first?").
       const isMem = mem[i] != null && String(mem[i]) === String(a);
+      const camp = fullPool.find(x=>String(x.id)===String(a));
+      if(camp){
+        const label = rows[i] ? getCampName(rows[i], _src) : "";
+        // Mirror the BADGE's own thresholds exactly (see nameWeak at render): a remembered mapping is
+        // trusted unless the names share nothing (<=0), while a fresh auto-match is flagged on a merely
+        // weak name (<0.45). Using only the <=0 rule here left the fresh weak-name rows (St Ambrose, UMD
+        // Engineering, Carroll CC) sorted by confidence and buried 120+ rows down while wearing a ⚠ badge.
+        const agree = nameAgreement(label, camp.campaignName);
+        if(termConflict(label, camp.campaignName) || (isMem ? agree <= 0 : agree < 0.45)) return 0;
+      }
       const c = conf[i];
-      if(!isMem && c !== undefined && c < 1.0) return 1;          // fuzzy auto-match → just below unmapped
-      return 2;                                                   // settled (remembered / exact / manual pick) → bottom
+      if(!isMem && c !== undefined && c < 1.0) return 2;          // fuzzy auto-match → below unmapped
+      return 3;                                                   // settled (remembered / exact / manual pick) → bottom
     };
     return rows.map((_,i)=>i).sort((a,b)=>{
       const ta=tier(a), tb=tier(b);
       if(ta!==tb) return ta-tb;
-      if(ta===1){ const ca=conf[a]??1, cb=conf[b]??1; if(ca!==cb) return ca-cb; } // weakest fuzzy match first
+      if(ta===2){ const ca=conf[a]??1, cb=conf[b]??1; if(ca!==cb) return ca-cb; } // weakest fuzzy match first
       return a-b;                                                 // stable: keep file order within tier
     });
   }
@@ -19071,7 +19142,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     });
     setFileRows(synthRows);
     setMapping(initMap); setMatchConf(initConf); setMemoryMap(memMap);
-    setRowOrder(computeRowOrder(synthRows, initMap, initConf, memMap));
+    setRowOrder(computeRowOrder(synthRows, initMap, initConf, memMap, source));
     setConfirmApplyPending(false);
     const totalAds=adSets.reduce((s,a)=>s+groups[a].creatives.length,0);
     const srcLabel = source==="Snapchat"?"Snapchat":"FB";
@@ -19189,18 +19260,52 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     // own lifetime total). Keep ACTIVE + Recrue_ so the review list is this agency's live campaigns;
     // other reps' clients simply won't match any of yours and drop out at the matching step.
     if(source==="TVsci Spend"){
-      // Ambio tracker: the shared TVsci sheet holds the whole network — keep ACTIVE + "Ambio_*" education
-      // accounts (this side's book); Recrue_* and other reps' rows simply won't match and drop out.
+      // Ambio tracker: the shared TVsci sheet holds the whole network — keep "Ambio_*" education accounts
+      // (this side's book); Recrue_* and other reps' rows simply won't match and drop out.
+      //
+      // The sheet lists a campaign once PER STATUS, so a stale INACTIVE copy would double-count a lifetime
+      // total → when a campaign HAS an active row, that's the one we keep.
+      //
+      // A campaign with NO active row is paused/off in TVsci. Keeping ALL of those floods the review list,
+      // because the sheet is the whole network (Austin: a sync surfaced 170+ random unmapped lines — other
+      // schools' paused campaigns and his own ended Fall flights). But keeping NONE of them hides a line you
+      // ARE running (Austin: paused Wayne UG lines never reached the list to be mapped). So: keep a paused
+      // line ONLY when it matches a campaign that's LIVE IN THIS TRACKER. Other schools match nothing;
+      // ended flights match only ARCHIVED campaigns (not in activeCamps) — both stay out. What's left is
+      // exactly the paused lines for campaigns you're actually running.
       const before = rows.length;
-      rows = rows.filter(r =>
-        String(r["Campaign Status"]||"").trim().toUpperCase() === "ACTIVE" &&
-        /^ambio[_\s-]/i.test(String(r["Ad Account Name"]||"").trim())
-      );
+      const ambioRows = rows.filter(r => /^ambio[_\s-]/i.test(String(r["Ad Account Name"]||"").trim()));
+      const _status   = r => String(r["Campaign Status"]||r["Status"]||"").trim();
+      const _isActive = r => _status(r).toUpperCase() === "ACTIVE";
+      const _isEnded  = r => /archiv|complete|ended|finished/i.test(_status(r));
+      // Candidate pool for the "is this one of mine?" test: LIVE (non-archived) campaigns on the TVsci
+      // platform family only, so a paused TVsci line can't be kept because it resembles a TD/SEM campaign.
+      const _tvPlats  = SOURCE_PLATFORMS[source];
+      const _mineCands = _tvPlats ? activeCamps.filter(c=>_tvPlats.has(c.platform)) : activeCamps;
+      const byName = {};
+      ambioRows.forEach(r => { const n=String(r["Campaign Name"]||"").trim().toLowerCase(); if(!n) return; (byName[n]=byName[n]||[]).push(r); });
+      rows = [];
+      let keptPaused = 0;
+      Object.values(byName).forEach(grp => {
+        const act = grp.filter(_isActive);
+        if(act.length){ rows.push(...act); return; }          // active row exists → use it, never sum the stale copy
+        const live = grp.filter(r=>!_isEnded(r));
+        if(!live.length) return;                              // every row ended/archived → finished flight, drop
+        const r0 = live[0];
+        const _nm = String(r0["Campaign Name"]||"").trim();
+        const hit = matchTVsciRow(_nm, r0["Ad Account Name"]||"", _mineCands, fuzzyScore);
+        if(!hit || !hit.id) return;
+        // The match alone isn't enough to ADD a row — the fuzzy is loose enough that a substring passes
+        // (USI→Purdue Business, Florida A&M→University of Florida). Demand a strict same-school agreement.
+        const _hitCamp = _mineCands.find(c=>String(c.id)===String(hit.id));
+        if(!_hitCamp || !sameSchoolStrict(_nm, _hitCamp.campaignName)) return;
+        rows.push(...live); keptPaused += live.length;                       // a campaign you're running → surface it
+      });
       if(!rows.length){
         setFileError(`No live Ambio rows found in this spend sheet. Expected an "Ad Account Name" like "Ambio_<Client>" with Campaign Status ACTIVE.`);
         return;
       }
-      setSavedMsg(`Filtered ${before.toLocaleString()} rows → ${rows.length} live Ambio campaign${rows.length!==1?"s":""}`);
+      setSavedMsg(`Filtered ${before.toLocaleString()} rows → ${rows.length} Ambio line${rows.length!==1?"s":""}${keptPaused?` (incl. ${keptPaused} paused line${keptPaused!==1?"s":""} for campaigns you're running)`:""}`);
     }
 
     // ── TVsci report: roll every row up to one row per campaign ───────────────────────────────────
@@ -19695,7 +19800,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     setMapping(initMap);
     setMatchConf(initConf);
     setMemoryMap(memMap);
-    setRowOrder(computeRowOrder(rows, initMap, initConf, memMap));
+    setRowOrder(computeRowOrder(rows, initMap, initConf, memMap, source));
     setConfirmApplyPending(false);
     const hiddenNote = dspHiddenLowImpr>0 ? ` · 🚫 ${dspHiddenLowImpr} row${dspHiddenLowImpr!==1?"s":""} under 100 impr hidden` : "";
     if(savedCount>0 && autoCount>0) setSavedMsg(`✓ ${savedCount} remembered · ⚡ ${autoCount} auto-matched · ${totalMatched}/${rows.length} total${hiddenNote}`);
@@ -20143,7 +20248,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
           {/* Search */}
           <input value={qciSearch} onChange={e=>setQciSearch(e.target.value)}
             placeholder="Search campaigns…"
-            style={{background:_lm?"#eaf5f1":"#08201d",border:`1px solid ${_lm?"#c4e0d8":"#182f2c"}`,borderRadius:6,padding:"4px 10px",color:_lm?"#0f172a":"#e3edec",fontSize:12,outline:"none",width:180,flexShrink:0}}/>
+            style={{background:_lm?"#eaf5f1":"#08201d",border:`1px solid ${_lm?"#c4e0d8":"#182f2c"}`,borderRadius:6,padding:"6px 12px",color:_lm?"#0f172a":"#e3edec",fontSize:13,outline:"none",width:230,flexShrink:0}}/>
 
           <div style={{display:"flex",gap:5,flexShrink:0}}>
             {btn(`+ Visible (${visibleCamps.length})`,()=>setSelected(s=>{const n=new Set(s);visibleCamps.forEach(c=>n.add(c.id));return n;}))}
@@ -20556,7 +20661,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                     setMapping(reMap); setMatchConf(reConf); setMemoryMap({});
                     // Re-sort the review list on the FRESH matches — otherwise rows keep the pre-reset order
                     // (file/alphabetical) and the fuzzy scores look unsorted (Austin). Weakest match floats up.
-                    setRowOrder(computeRowOrder(fileRows, reMap, reConf, {}));
+                    setRowOrder(computeRowOrder(fileRows, reMap, reConf, {}, fileSource));
                     setSavedMsg(`🗑 Memory cleared for ${fileSource} · ⚡ Re-matched ${autoC} rows`);
                   }}
                   style={{background:_lm?"#fee2e2":"#1a0808",border:`1px solid ${_lm?"#fca5a5":"#ef444430"}`,borderRadius:5,padding:"3px 9px",color:_lm?"#dc2626":"#f87171",fontSize:10,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap"}}
@@ -20659,7 +20764,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 if(isIgnoredName(getCampName(row, fileSource))) return false;
                 const cid = mapping[i];
                 const cn = cid ? ((fullPool.find(x=>String(x.id)===String(cid))||{}).campaignName||"").toLowerCase() : "";
-                return n.includes(q) || cn.includes(q);
+                return n.includes(q) || cn.includes(q) || acronymHit(_leadTok(getCampName(row,fileSource)), q) || acronymHit(q, ambioClientRaw(getCampName(row,fileSource)));
               }).length;
               // How many rows still want a human look — drives the ⚠ Needs-review toggle's count.
               const needN = fileRows.filter((row,i)=> !isIgnoredName(getCampName(row,fileSource)) && rowNeedsReview(i)).length;
@@ -20670,7 +20775,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                     onChange={e=>setRowSearch(e.target.value)}
                     placeholder={`Search ${fileRows.length - ignoredInFileCount} rows — file name or mapped campaign…`}
                     style={{flex:1,background:_lm?"#eaf5f1":"#0b2522",border:`1px solid ${rowSearch?"#00c896":(_lm?"#b6dccf":"#182f2c")}`,
-                            borderRadius:6,padding:"5px 10px",color:_lm?"#0f172a":"#f4f8f7",fontSize:11,outline:"none"}}
+                            borderRadius:6,padding:"7px 12px",color:_lm?"#0f172a":"#f4f8f7",fontSize:12.5,outline:"none"}}
                   />
                   {rowSearch && (
                     <>
@@ -20713,7 +20818,10 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                   const q = rowSearch.trim().toLowerCase();
                   const cid = mapping[i];
                   const cn = cid ? ((fullPool.find(x=>String(x.id)===String(cid))||{}).campaignName||"").toLowerCase() : "";
-                  if(!(name||"").toLowerCase().includes(q) && !cn.includes(q)) return null;
+                  // Also match by INITIALS ↔ full name, so "Mount St Mary's" finds the file's "MSMU" line and
+                  // vice-versa (Austin: couldn't find an initials-named line by typing the school's real name).
+                  const acr = acronymHit(_leadTok(name), q) || acronymHit(q, ambioClientRaw(name));
+                  if(!(name||"").toLowerCase().includes(q) && !cn.includes(q) && !acr) return null;
                 }
                 // For TradeDesk rows, show the advertiser name (client name) as the primary label
                 const ttdAdvName = fileSource==="TradeDesk" ? getTTDAdvertiserName(row) : "";
