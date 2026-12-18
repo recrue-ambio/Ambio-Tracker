@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026b";
+const APP_VERSION = "v12/18/2026c";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -13060,15 +13060,29 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           destructive ✕ (clear metrics) is pushed to the far right with a divider, so Edit is easy to hit
           and hard to confuse with Clear. */}
       <div style={{display:"flex",flexDirection:"row",gap:5,alignItems:"center"}}>
-        {/* Quick pause/activate without opening the modal */}
-        {c.status === "active" && (
-          <button onClick={()=>onSetStatus(c.id, "off")} title="Pause campaign (set to off)"
-            style={{background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:5,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>⏸</button>
-        )}
-        {c.status === "off" && (
-          <button onClick={()=>onSetStatus(c.id, "active")} title="Activate campaign"
-            style={{background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:5,color:lightMode?"#024744":"#00d48a",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>▶</button>
-        )}
+        {/* STATUS CHIP — always shown, in the status's own colour, and still the one-click pause/activate.
+            This slot used to hold a bare ⏸ / ▶ that rendered ONLY for "active" and "off"; every other
+            status (Pending, Pacing Behind, Pacing Ahead, Paused, Close to Goal) left it EMPTY, so the
+            row gave no clue what state it was in — which is how a campaign sat Off, out of the TVsci
+            check-in list, with nothing on the Pacing row saying so. Austin: "we don't usually pause
+            campaigns" — reading the status matters more here than the button did. */}
+        {(()=>{
+          const st   = c.status || "";
+          const cfg  = STATUS_CFG[st] || STATUS_CFG[""];
+          const SHORT= {"active":"ACTIVE","pacing-ahead":"AHEAD","pacing-behind":"BEHIND","off":"OFF","paused":"PAUSED","close-to-goal":"CLOSE","":"PENDING"};
+          const txt  = SHORT[st] || String(cfg.label||"").toUpperCase();
+          // Only active/off flip on click — exactly the two the old buttons handled, so no new way to
+          // change data by accident. Every other status is a read-only label.
+          const flip = st === "active" ? "off" : (st === "off" ? "active" : null);
+          const base = {fontSize:8.5,fontWeight:800,letterSpacing:"0.04em",padding:"3px 6px",borderRadius:4,
+                        lineHeight:1,whiteSpace:"nowrap",border:`1px solid ${cfg.color}66`,color:cfg.color,
+                        background:lightMode?"transparent":cfg.bg,flexShrink:0};
+          return flip
+            ? <button onClick={()=>onSetStatus(c.id, flip)}
+                title={`${cfg.label} — click to ${flip === "off" ? "pause (set to off)" : "activate"}`}
+                style={{...base,cursor:"pointer",fontFamily:"inherit"}}>{txt}</button>
+            : <span title={`${cfg.label} — change it in ✎ Edit`} style={base}>{txt}</span>;
+        })()}
         <button onClick={()=>onEdit(c)} title="Edit campaign — open the full editor"
           style={{display:"inline-flex",alignItems:"center",gap:4,background:lightMode?"#d1faf0":"#06251f",border:`1px solid ${lightMode?"#5eead4":"#2dd4bf55"}`,borderRadius:5,color:lightMode?"#0f766e":"#7fe3d5",fontSize:11,fontWeight:700,padding:"4px 9px",cursor:"pointer",lineHeight:1,whiteSpace:"nowrap"}}>✎ Edit</button>
         {/* divider so Clear isn't adjacent to Edit */}
@@ -14046,7 +14060,24 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                   {/* Group pause/activate — flip the WHOLE group in one click instead of each line (Austin).
                       Acts on ALL campaigns sharing this pacing group (by name), not just the visible rows, so a
                       member hidden by a filter is still paused/activated. */}
-                  <div style={{display:"flex",justifyContent:"flex-end"}}>
+                  <div style={{display:"flex",justifyContent:"flex-end",alignItems:"center",gap:5}}>
+                    {/* Stopped-member chip. A group can be MIXED — University of Arkansas Fort Smith is
+                        4 paused + 1 active — and the header gave no sign of it, so a collapsed group
+                        looked entirely normal while most of its lines were dark (and therefore absent
+                        from the TVsci check-in). Only shown when something is stopped. */}
+                    {(()=>{ const mem=(campaigns||[]).filter(c=>effGroup(c)===u.key);
+                      const stopped=mem.filter(c=>isStoppedStatus(c.status||"active"));
+                      if(!stopped.length) return null;
+                      const allOff=stopped.every(c=>c.status==="off");
+                      const cfg=STATUS_CFG[allOff?"off":"paused"];
+                      const word=allOff?"OFF":"PAUSED";
+                      const all=stopped.length===mem.length;
+                      return <span title={`${stopped.length} of ${mem.length} line${mem.length!==1?"s":""} in this group ${all?"are":"are"} ${allOff?"off":"paused"} — they don't deliver and won't appear in the Quick Check-in`}
+                        style={{fontSize:8.5,fontWeight:800,letterSpacing:"0.04em",padding:"3px 6px",borderRadius:4,lineHeight:1,
+                                whiteSpace:"nowrap",border:`1px solid ${cfg.color}66`,color:cfg.color,
+                                background:lightMode?"transparent":cfg.bg,flexShrink:0}}>
+                        {all?`ALL ${word}`:`${stopped.length}/${mem.length} ${word}`}</span>;
+                    })()}
                     {(()=>{ const inGroup=c=>effGroup(c)===u.key;
                       const anyActive=(campaigns||[]).some(c=>inGroup(c)&&(c.status||"active")==="active");
                       return anyActive
