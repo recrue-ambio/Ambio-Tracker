@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026c";
+const APP_VERSION = "v12/18/2026b";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1759,45 +1759,26 @@ function reconcileMetricFields(list) {
 // for that span and is divided across them (so "40K Feb/March" = 20K each, matching the legacy
 // rule), while a single bare month ("95K March") is just that month's amount.
 function parseGoalSchedule(note1) {
-  const byMonth = {}, byYm = {}; let hasSchedule = false;
-  if (!note1) return { byMonth, byYm, hasSchedule };
+  const byMonth = {}; let hasSchedule = false;
+  if (!note1) return { byMonth, hasSchedule };
   const s = String(note1).replace(/\([^)]*\)/g, " ").replace(/\$/g, " "); // drop "(15-20% Oregon)", "$"
   const MIDX = { jan:0, feb:1, mar:2, apr:3, may:4, jun:5, jul:6, aug:7, sep:8, oct:9, nov:10, dec:11 };
   const parseAmt = str => { const m = str.replace(/,/g,"").match(/([\d.]+)\s*([kmKM])?/); if(!m) return null; let n=parseFloat(m[1]); const u=(m[2]||"").toLowerCase(); if(u==="k")n*=1000; if(u==="m")n*=1e6; return isNaN(n)?null:Math.round(n); };
-  // A month may carry a YEAR ("34.5K Nov26", "34.5K Nov '27", "34.5K Nov 2027"). A flight longer than a
-  // year, or one that runs the same month in two different years, needs it — plain "Nov" can't say which.
-  // Scan the month tokens FIRST so a year suffix is never mistaken for an amount further down.
-  const monHits = []; let mh;
-  // The year must be ATTACHED ("Nov26", "Nov2027") or apostrophe-marked ("Nov '27"). A plain space is
-  // never a year separator, or "64K Nov 64K Dec" would read November as the year 2064.
-  const monRe = /(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:\s*'\s*(\d{2,4})|(\d{2,4}))?(?![\d.])/gi;
-  while ((mh = monRe.exec(s))) {
-    const idx = MIDX[mh[1].slice(0,3).toLowerCase()]; if (idx == null) continue;
-    let yr = (mh[2] || mh[3]) ? parseInt(mh[2] || mh[3],10) : null;
-    if (yr != null && yr < 100) yr += 2000;
-    monHits.push({ s: mh.index, e: mh.index + mh[0].length, idx, yr });
-  }
-  const inMonth = pos => monHits.some(h => pos >= h.s && pos < h.e);
-  // The K/M unit only counts when it isn't the first letter of a word — otherwise "34482 Mar27" grabs
-  // the "M" of March as its unit, the amount's end lands inside the month token, and March silently
-  // loses its goal. Same trap for May.
-  const toks = []; let m; const findRe = /\d[\d.,]*(?:\s*[kmKM](?![a-zA-Z]))?/g;
-  while ((m = findRe.exec(s))) { if (inMonth(m.index)) continue; toks.push({ amt: parseAmt(m[0]), start: m.index, end: m.index + m[0].length }); }
+  const toks = []; let m; const findRe = /\d[\d.,]*\s*[kmKM]?/g;
+  while ((m = findRe.exec(s))) toks.push({ amt: parseAmt(m[0]), start: m.index, end: m.index + m[0].length });
+  const monSrc = "(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*";
   toks.forEach((t, i) => {
     if (t.amt == null) return;
     const segEnd = i + 1 < toks.length ? toks[i + 1].start : s.length;
-    const months = monHits.filter(h => h.s >= t.end && h.s < segEnd);
-    if (!months.length) return;
     const seg = s.slice(t.end, segEnd);
-
+    const months = []; let mm; const re = new RegExp(monSrc, "gi");
+    while ((mm = re.exec(seg))) { const idx = MIDX[mm[1].slice(0,3).toLowerCase()]; if (idx != null) months.push(idx); }
+    if (!months.length) return;
     const perMonth = /^\s*(?:views?\s*)?\/?\s*mo\b/i.test(seg) || /^\s*monthly/i.test(seg);
     const each = perMonth ? t.amt : Math.round(t.amt / months.length); // span total → divide
-    months.forEach(h => {
-      byMonth[h.idx] = each; hasSchedule = true;
-      if (h.yr != null) byYm[`${h.yr}-${String(h.idx+1).padStart(2,"0")}`] = each;
-    });
+    months.forEach(idx => { byMonth[idx] = each; hasSchedule = true; });
   });
-  return { byMonth, byYm, hasSchedule };
+  return { byMonth, hasSchedule };
 }
 
 // Parse monthly goal from note1: "125K/Mo", "100K Monthly", "72K/Mo", "41K/Mo (15-20% Oregon)"
@@ -1808,23 +1789,10 @@ function parseGoalSchedule(note1) {
 function parseMonthlyGoal(note1, targetMonthIdx) {
   if (!note1) return null;
   // Month-aware: if note1 spells out per-month phases and we know which month we're resolving,
-  // return that month's amount. `targetMonthIdx` may be a month index (0-11) OR a "YYYY-MM" string —
-  // pass the "YYYY-MM" form wherever the year is known, so a flight running the same month in two
-  // different years (Nov 2026 and Nov 2027) resolves to the right one.
+  // return that month's amount.
   if (targetMonthIdx != null) {
-    const _ym  = (typeof targetMonthIdx === "string" && /^\d{4}-\d{2}$/.test(targetMonthIdx)) ? targetMonthIdx : null;
-    const _idx = _ym ? (parseInt(_ym.slice(5,7),10) - 1) : targetMonthIdx;
     const sched = parseGoalSchedule(note1);
-    if (sched.hasSchedule) {
-      if (_ym && sched.byYm[_ym] != null) return sched.byYm[_ym];
-      // A year-tagged schedule is COMPLETE: every month it means to run is named with its year, so a
-      // month that isn't there is a month the campaign is off — 0, not a share of the total.
-      const yearTagged = Object.keys(sched.byYm).length > 0;
-      if (_ym && yearTagged) return 0;
-      if (sched.byMonth[_idx] != null) return sched.byMonth[_idx];
-      // Untagged multi-phase schedule ("64K Nov 64K Dec …"): a month it doesn't name is also off.
-      return 0;
-    }
+    if (sched.hasSchedule && sched.byMonth[targetMonthIdx] != null) return sched.byMonth[targetMonthIdx];
   }
   // Strip leading $ so SEM goals like "$900/Mo" and "$2,925/Mo" parse correctly
   const s = note1.trim().replace(/^\$/, "");
@@ -1958,32 +1926,20 @@ function goalOrBudgetLabel(c){
 // The effective monthly pacing goal for a campaign: the explicit monthly goal from Note 1 (e.g.
 // "125K/Mo") if present, otherwise the current pacing month's prorated share of the TOTAL contract
 // Goal (for flight-spanning campaigns entered with a total Goal + flight dates but no monthly goal).
-// "YYYY-MM" for a Date — the key a goal schedule is resolved by, so Nov 2026 and Nov 2027 stay apart.
-function ymOfDate(d){ const x = d || new Date(); return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,"0")}`; }
 function effectiveMonthlyGoal(c) {
   if (!c) return 0;
-  const explicit = parseMonthlyGoal(c.note1, ymOfDate(pacingNow()));
-  // 0 from a schedule means "not running this month" and is the ANSWER, not a missing value — a month
-  // the schedule skips must not quietly pick up a prorated share of the flight total.
-  if (explicit != null && explicit >= 0) return explicit;
+  const explicit = parseMonthlyGoal(c.note1, pacingNow().getMonth());
+  if (explicit && explicit > 0) return explicit;
   // pacingGoalRaw = the DOLLAR budget for spend-paced (Ambio) campaigns, else the Goal string.
   return proratedMonthlyGoalFromTotal(parseGoalNumber(pacingGoalRaw(c)), c.startDate, c.endDate, pacingNow()) || 0;
-}
-// True when a goal schedule exists and deliberately leaves THIS month out — the campaign is dark for
-// the month by plan (seasonal flight), not merely missing a number.
-function scheduledOffThisMonth(c, when) {
-  if (!c || !c.note1) return false;
-  const sched = parseGoalSchedule(c.note1);
-  if (!sched.hasSchedule) return false;
-  return parseMonthlyGoal(c.note1, ymOfDate(when || pacingNow())) === 0;
 }
 // True when the pacing goal is DERIVED from the total contract Goal spread across the flight (no
 // explicit monthly goal in Note 1) — drives the small "flight" tag so it's clear the shown target is
 // this month's prorated share, not a hard monthly number.
 function monthlyGoalIsFromFlight(c) {
   if (!c) return false;
-  const explicit = parseMonthlyGoal(c.note1, ymOfDate(pacingNow()));
-  if (explicit != null && explicit >= 0) return false;
+  const explicit = parseMonthlyGoal(c.note1, pacingNow().getMonth());
+  if (explicit && explicit > 0) return false;
   return proratedMonthlyGoalFromTotal(parseGoalNumber(c.goal), c.startDate, c.endDate, pacingNow()) > 0;
 }
 
@@ -2224,7 +2180,7 @@ function computeMonthlyPacing(arg1, arg2, arg3) {
   const now = pacingNow();
   // Resolve the goal for the month we're actually pacing (handles multi-phase note1 like
   // "94K/Mo Mar/Apr/May 47K/Mo June" → uses 47K in June).
-  let goal = parseMonthlyGoal(note1, ymOfDate(now));
+  let goal = parseMonthlyGoal(note1, now.getMonth());
   // Spend-paced (Ambio): the goal is a DOLLAR BUDGET — the explicit `budget` field (management-fee
   // campaigns) or the dollar amount in the Goal string ("$10.24k/TOT" → 10,240) — prorated to this
   // month's share of the flight. So we pace $ spent vs. $ budget, not impressions.
@@ -2234,8 +2190,7 @@ function computeMonthlyPacing(arg1, arg2, arg3) {
   }
   // No explicit monthly goal? Fall back to the prorated share of the TOTAL contract Goal across the
   // flight, so a flight-spanning campaign (total Goal + dates, no "X/Mo") paces in the This-Month view.
-  // A schedule that returns 0 has ANSWERED (off this month) — don't prorate over the top of it.
-  if (goal == null && camp) goal = proratedMonthlyGoalFromTotal(parseGoalNumber(camp.goal), camp.startDate, camp.endDate, now);
+  if ((!goal || goal <= 0) && camp) goal = proratedMonthlyGoalFromTotal(parseGoalNumber(camp.goal), camp.startDate, camp.endDate, now);
   if (!goal || goal <= 0 || !delivered) return null;
 
   const _y = now.getFullYear(), _mo = now.getMonth();
@@ -2556,10 +2511,9 @@ function computeDailyTarget(impressions, note1, startDate, endDate, totalGoalRaw
   const daysSoFar  = Math.max(0, Math.min(windowDays - 1, Math.round((now - winStart) / _dayMs))); // completed, excl today
   const daysLeft   = Math.max(0, Math.min(windowDays, Math.round((winEnd - now) / _dayMs) + 1));    // remaining, incl today
 
-  let goal = parseMonthlyGoal(note1, ymOfDate(now));
+  let goal = parseMonthlyGoal(note1, _mo);
   // No explicit monthly goal? Prorate the TOTAL contract Goal across the flight for this month's share.
-  // A schedule returning 0 (off this month) has answered — leave it at 0 rather than proration.
-  if (goal == null && totalGoalRaw) goal = proratedMonthlyGoalFromTotal(parseGoalNumber(totalGoalRaw), startDate, endDate, now);
+  if ((!goal || goal <= 0) && totalGoalRaw) goal = proratedMonthlyGoalFromTotal(parseGoalNumber(totalGoalRaw), startDate, endDate, now);
   const delivered = parseInt(impressions) || 0;
   if (!goal || goal <= 0) return null;
 
@@ -5919,42 +5873,23 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
     if (isNew) return "dates";   // NEW campaign defaults to ✈ Flights (Austin); editing an existing flat line stays flat
     return "flat";
   });
-  const [scheduleGoals, setScheduleGoals] = useState({});     // month mode: {"YYYY-MM": "50000"}
+  const [scheduleGoals, setScheduleGoals] = useState({});     // month mode: {monthIdx: "50000"}
   const [segments, setSegments] = useState([]);               // dates mode: [{start,end,goal}]
-  // EVERY calendar month the flight touches, in order, as real year-months. No de-duplication: a flight
-  // longer than a year gets a row for Nov 2026 AND Nov 2027, so the two can carry different numbers and
-  // the second year isn't invisible. Capped at 36 months.
-  function flightMonthsList(startISO, endISO) {
+  // Distinct calendar-month indices spanned by the flight, in order (dedup handles multi-year flights —
+  // the schedule format is month-of-year, matching parseGoalSchedule).
+  function flightMonthIdxs(startISO, endISO) {
     const s=(startISO||"").match(/^(\d{4})-(\d{2})/), e=(endISO||"").match(/^(\d{4})-(\d{2})/);
     if(!s||!e) return [];
-    let y=+s[1], m=+s[2]-1; const ey=+e[1], em=+e[2]-1; const out=[];
-    while(y<ey || (y===ey && m<=em)){ out.push({ y, m, ym:`${y}-${String(m+1).padStart(2,"0")}` }); m++; if(m>11){m=0;y++;} if(out.length>=36)break; }
+    let y=+s[1], m=+s[2]-1; const ey=+e[1], em=+e[2]-1; const out=[], seen=new Set();
+    while(y<ey || (y===ey && m<=em)){ if(!seen.has(m)){seen.add(m);out.push(m);} m++; if(m>11){m=0;y++;} if(out.length>24)break; }
     return out;
   }
-  // Does this flight hit the same month-of-year twice? Then the schedule string MUST carry years
-  // ("34.5K Nov26 34.5K Nov27") or the two months collapse into one.
-  function scheduleNeedsYears(list){ return (list||[]).length > new Set((list||[]).map(x=>x.m)).size; }
-  // Build the Note 1 schedule string from {ym: amount} — year-tagged only when the flight requires it,
-  // so single-year schedules keep their familiar "64K Nov 64K Dec" shape.
-  function buildScheduleNote(list, amountOf){
-    const yrs = scheduleNeedsYears(list);
-    const parts=[]; let total=0;
-    (list||[]).forEach(mo=>{ const n = amountOf(mo); if(n>0){ parts.push(`${_exactKs(n)} ${_MONF[mo.m]}${yrs?String(mo.y).slice(2):""}`); total+=n; } });
-    return { note: parts.join(" "), total };
-  }
   function seedSchedule() {
-    const months = flightMonthsList(f.startDate, f.endDate);
+    const months = flightMonthIdxs(f.startDate, f.endDate);
     const sched = parseGoalSchedule(f.note1);
-    const flat = parseGoalSchedule(f.note1).hasSchedule ? 0 : (parseMonthlyGoal(f.note1) || 0);
+    const flat = parseMonthlyGoal(f.note1) || 0;
     const init = {};
-    // Seed each real month from the year-tagged schedule first, then the month-of-year one, then a flat
-    // "25K/Mo". A month the existing schedule skips seeds BLANK — blank means "not running".
-    months.forEach(mo => {
-      const v = sched.byYm[mo.ym] != null ? sched.byYm[mo.ym]
-              : sched.byMonth[mo.m] != null ? sched.byMonth[mo.m]
-              : flat;
-      init[mo.ym] = v>0 ? String(v) : "";
-    });
+    months.forEach(idx => { const v = sched.byMonth[idx] != null ? sched.byMonth[idx] : flat; init[idx] = v>0 ? String(v) : ""; });
     setScheduleGoals(init);
     return { init, months };
   }
@@ -5980,41 +5915,31 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
   const _gNum = s => parseInt(String(s==null?"":s).replace(/[,\s]/g,""))||0;
   const _MONF = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
   const _fmtKs = n => n>=1000000?(+(n/1000000).toFixed(2))+"M":n>=1000?(+(n/1000).toFixed(n>=10000?0:1))+"K":String(Math.round(n));
-  // "64K" is friendlier than "64000", but a goal of 34,482 must NOT be filed as "34K" — the schedule
-  // string IS the stored number, so a lossy abbreviation would silently change the goal. Abbreviate only
-  // when the short form reads back as the SAME number; otherwise write the digits out.
-  const _exactKs = n => { const t=_fmtKs(n); const m=String(t).match(/^([\d.]+)([KM])?$/i); let back=NaN; if(m){ let v=parseFloat(m[1]); const u=(m[2]||"").toUpperCase(); if(u==="K")v*=1e3; if(u==="M")v*=1e6; back=Math.round(v); } return back===Math.round(n) ? t : String(Math.round(n)); };
   const _dISPs = iso => { const m=(iso||"").match(/^(\d{4})-(\d{2})-(\d{2})/); return m?`${parseInt(m[2])}/${parseInt(m[3])}/${m[1].slice(2)}`:""; };
   function applySegmentsToForm(segs){
-    // Day-share split keyed by YEAR-MONTH, not month-of-year: a flight with two Novembers used to add
-    // them together and write one doubled "69K Nov" line. Each November now keeps its own number.
-    const segMonthSplit=(a,b,goal)=>{const out={};const [ay,am,ad]=a.split("-").map(Number),[by,bm,bd]=b.split("-").map(Number);const start=new Date(ay,am-1,ad),end=new Date(by,bm-1,bd);const td=Math.round((end-start)/86400000)+1;if(td<=0)return out;const cur=new Date(start);let g=0;while(cur<=end&&g<2000){const k=`${cur.getFullYear()}-${String(cur.getMonth()+1).padStart(2,"0")}`;out[k]=(out[k]||0)+1;cur.setDate(cur.getDate()+1);g++;}Object.keys(out).forEach(k=>{out[k]=goal*out[k]/td;});return out;};
+    const segMonthSplit=(a,b,goal)=>{const out={};const [ay,am,ad]=a.split("-").map(Number),[by,bm,bd]=b.split("-").map(Number);const start=new Date(ay,am-1,ad),end=new Date(by,bm-1,bd);const td=Math.round((end-start)/86400000)+1;if(td<=0)return out;const cur=new Date(start);let g=0;while(cur<=end&&g<2000){const mi=cur.getMonth();out[mi]=(out[mi]||0)+1;cur.setDate(cur.getDate()+1);g++;}Object.keys(out).forEach(k=>{out[k]=goal*out[k]/td;});return out;};
     const valid=(segs||[]).filter(s=>s&&s.start&&s.end&&s.end>=s.start&&_gNum(s.goal)>0);
     if(valid.length){const starts=valid.map(s=>s.start).sort(),ends=valid.map(s=>s.end).sort();set("startDate",starts[0]);set("endDate",ends[ends.length-1]);}
-    const byYm={};let total=0;
-    valid.forEach(s=>{const gg=_gNum(s.goal);total+=gg;const sp=segMonthSplit(s.start,s.end,gg);Object.keys(sp).forEach(k=>{byYm[k]=(byYm[k]||0)+sp[k];});});
+    const byMonth={};let total=0;
+    valid.forEach(s=>{const gg=_gNum(s.goal);total+=gg;const sp=segMonthSplit(s.start,s.end,gg);Object.keys(sp).forEach(k=>{byMonth[k]=(byMonth[k]||0)+sp[k];});});
     let note1="";
-    if(valid.length){const starts=valid.map(s=>s.start).sort(),ends=valid.map(s=>s.end).sort();const order=flightMonthsList(starts[0],ends[ends.length-1]);note1=buildScheduleNote(order,mo=>Math.round(byYm[mo.ym]||0)).note;set("goal",`${_exactKs(Math.round(total))}`);}  /* goal box = number only; dates live in the Start/End fields (the user) */
+    if(valid.length){const starts=valid.map(s=>s.start).sort(),ends=valid.map(s=>s.end).sort();const order=flightMonthIdxs(starts[0],ends[ends.length-1]);note1=order.filter(i=>byMonth[i]>0).map(i=>`${_fmtKs(Math.round(byMonth[i]))} ${_MONF[i]}`).join(" ");set("goal",`${_fmtKs(Math.round(total))}`);}  /* goal box = number only; dates live in the Start/End fields (the user) */
     set("note1",note1);
     set("flightSegments",valid.map(s=>({start:s.start,end:s.end,goal:String(_gNum(s.goal))})));
   }
   function applyScheduleToForm(goalsObj, months){
-    const { note, total } = buildScheduleNote(months, mo=>_gNum(goalsObj[mo.ym]));
-    set("note1",note);
-    if(total>0)set("goal",`${_exactKs(total)}`);  /* goal box = number only; dates live in the Start/End fields */
+    const parts=[];let total=0;
+    (months||[]).forEach(idx=>{const n=_gNum(goalsObj[idx]);if(n>0){parts.push(`${_fmtKs(n)} ${_MONF[idx]}`);total+=n;}});
+    set("note1",parts.join(" "));
+    if(total>0)set("goal",`${_fmtKs(total)}`);  /* goal box = number only; dates live in the Start/End fields */
     set("flightSegments",[]);
   }
-  // The current Note-1 schedule resolved against the flight's REAL months → { "YYYY-MM": number }.
-  // Year-tagged entries win; an untagged month-of-year applies to each year the flight touches it.
-  function currentScheduleByYm(){
-    const list = flightMonthsList(f.startDate, f.endDate);
-    const sched = parseGoalSchedule(f.note1);
-    const out = {};
-    list.forEach(mo => {
-      const v = sched.byYm[mo.ym] != null ? sched.byYm[mo.ym] : (sched.byMonth[mo.m] != null ? sched.byMonth[mo.m] : 0);
-      if (v > 0) out[mo.ym] = v;
-    });
-    return { list, phases: out };
+  // Parse a multi-phase Note-1 ("1000K Sep 1000K Oct 1000K Nov") into { monthIdx: number }.
+  function parseMonthPhases(note1){
+    const out={}; const ML=["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+    const re=/([\d.,]+)\s*([KM])?\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/gi; let m;
+    while((m=re.exec(note1||""))){ let n=parseFloat(m[1].replace(/,/g,""))||0; const u=(m[2]||"").toUpperCase(); n=u==="M"?n*1e6:u==="K"?n*1e3:n; const mi=ML.indexOf(m[3].toLowerCase()); if(mi>=0&&n>0) out[mi]=n; }
+    return out;
   }
   // When the total Goal is hand-edited on a SCHEDULED flight (By-month note1 or By-dates flightSegments),
   // rescale the per-month / per-window pieces PROPORTIONALLY so the pacing — which is driven by note1 /
@@ -6037,13 +5962,14 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
       return;
     }
     // By-month multi-phase note1
-    const { list, phases } = currentScheduleByYm(); const keys = Object.keys(phases);
-    if(keys.length && list.length){
+    const phases = parseMonthPhases(f.note1); const keys = Object.keys(phases);
+    if(keys.length){
       const oldTotal = keys.reduce((s,k)=>s+phases[k],0);
       if(oldTotal>0 && Math.round(oldTotal)!==Math.round(newTotal)){
         const scale = newTotal/oldTotal;
         const scaledObj={}; keys.forEach(k=>{ scaledObj[k]=String(Math.max(0,Math.round(phases[k]*scale))); });
-        applyScheduleToForm(scaledObj, list);
+        const months = flightMonthIdxs(f.startDate, f.endDate);
+        applyScheduleToForm(scaledObj, months.length?months:keys.map(Number));
         setScheduleGoals(prev=>({...prev, ...scaledObj}));
       }
     }
@@ -6506,35 +6432,30 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   const numIn = {background:_lm?"#eaf5f1":"#0b2522",border:`1px solid ${_lm?"#b6dccf":"#182f2c"}`,borderRadius:5,padding:"5px 8px",color:_lm?"#0f172a":"#e3edec",fontSize:12,outline:"none"};
 
                   if (goalMode === "month") {
-                    // One row per REAL month of the flight (Nov 2026 and Nov 2027 are separate rows), so a
-                    // flight longer than a year is fully editable and a blank month means "not running".
-                    const months = flightMonthsList(f.startDate, f.endDate);
-                    const showYears = scheduleNeedsYears(months) || new Set(months.map(x=>x.y)).size > 1;
+                    const months = flightMonthIdxs(f.startDate, f.endDate);
                     const applySchedule = (goalsObj) => {
-                      const { note, total } = buildScheduleNote(months, mo=>parseInt((goalsObj[mo.ym]||"").toString().replace(/[,\s]/g,""))||0);
-                      set("note1", note);
-                      if(total>0) set("goal", `${_exactKs(total)}`);  /* goal box = number only; dates live in the Start/End fields (the user) */
+                      const parts=[]; let total=0;
+                      months.forEach(idx => { const n=parseInt((goalsObj[idx]||"").toString().replace(/[,\s]/g,""))||0; if(n>0){ parts.push(`${fmtKs(n)} ${MONF[idx]}`); total+=n; } });
+                      set("note1", parts.join(" "));
+                      if(total>0) set("goal", `${fmtKs(total)}`);  /* goal box = number only; dates live in the Start/End fields (the user) */
                     };
                     if(!months.length) return <div style={{marginTop:6,fontSize:10,color:_lm?"#dc2626":"#f87171"}}>Set the Start &amp; End dates above first — then each month in the flight appears here to fill in.</div>;
-                    const total = months.reduce((s,mo)=>s+(parseInt((scheduleGoals[mo.ym]||"").toString().replace(/[,\s]/g,""))||0),0);
-                    const offCount = months.filter(mo=>!(parseInt((scheduleGoals[mo.ym]||"").toString().replace(/[,\s]/g,""))||0)).length;
+                    const total = months.reduce((s,idx)=>s+(parseInt((scheduleGoals[idx]||"").toString().replace(/[,\s]/g,""))||0),0);
                     return (
                       <div style={boxWrap}>
-                        <div style={{fontSize:9,color:_lm?"#789e99":"#72b0a9",marginBottom:7,textTransform:"uppercase",letterSpacing:"0.05em",fontWeight:700}}>{money?"Budget ($)":isViews?"Views":"Impressions"} per month · piped straight into the pacing bars · leave a month blank to skip it</div>
-                        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(160px,1fr))",gap:7}}>
-                          {months.map(mo => {
-                            const on = (parseInt((scheduleGoals[mo.ym]||"").toString().replace(/[,\s]/g,""))||0) > 0;
-                            return (
-                            <div key={mo.ym} style={{display:"flex",alignItems:"center",gap:6,opacity:on?1:0.62}}>
-                              <span style={{fontSize:10,fontWeight:700,color:on?(_lm?"#527a75":"#a2c1bd"):(_lm?"#9bb5b1":"#5d817c"),width:showYears?46:34,flexShrink:0}}>{MONF[mo.m]}{showYears?` ’${String(mo.y).slice(2)}`:""}</span>
-                              <input type="number" value={scheduleGoals[mo.ym]||""} placeholder="off" title={`${MONL[mo.m]} ${mo.y}${on?"":" — blank = not running this month"}`}
-                                onChange={e=>{ const next={...scheduleGoals,[mo.ym]:e.target.value}; setScheduleGoals(next); applySchedule(next); }}
+                        <div style={{fontSize:9,color:_lm?"#789e99":"#72b0a9",marginBottom:7,textTransform:"uppercase",letterSpacing:"0.05em",fontWeight:700}}>{money?"Budget ($)":isViews?"Views":"Impressions"} per month · piped straight into the pacing bars</div>
+                        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:7}}>
+                          {months.map(idx => (
+                            <div key={idx} style={{display:"flex",alignItems:"center",gap:6}}>
+                              <span style={{fontSize:10,fontWeight:700,color:_lm?"#527a75":"#a2c1bd",width:34,flexShrink:0}}>{MONF[idx]}</span>
+                              <input type="number" value={scheduleGoals[idx]||""} placeholder="0" title={MONL[idx]}
+                                onChange={e=>{ const next={...scheduleGoals,[idx]:e.target.value}; setScheduleGoals(next); applySchedule(next); }}
                                 style={{...numIn,flex:1,minWidth:0}}/>
                             </div>
-                          );})}
+                          ))}
                         </div>
                         <div style={{marginTop:8,paddingTop:7,borderTop:`1px solid ${_lm?"#d5eae2":"#0b302c"}`,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:10}}>
-                          <span style={{color:_lm?"#789e99":"#72b0a9"}}>{months.length} month{months.length!==1?"s":""} in flight{offCount?` · ${offCount} not running`:""}</span>
+                          <span style={{color:_lm?"#789e99":"#72b0a9"}}>{months.length} month{months.length!==1?"s":""} in flight</span>
                           <span style={{color:_lm?"#1d4ed8":"#00d9ff",fontWeight:700}}>Flight total: {fmtTot(total)}</span>
                         </div>
                       </div>
@@ -6542,15 +6463,14 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                   }
 
                   // ── dates mode ── custom flight segments {start,end,goal}
-                  // Keyed by YEAR-MONTH so two Novembers in one flight stay separate (they used to be summed).
-                  const segMonthSplit = (a,b,goal) => { const out={}; const [ay,am,ad]=a.split("-").map(Number),[by,bm,bd]=b.split("-").map(Number); const start=new Date(ay,am-1,ad),end=new Date(by,bm-1,bd); const td=Math.round((end-start)/86400000)+1; if(td<=0) return out; const cur=new Date(start); let g=0; while(cur<=end&&g<2000){ const k=`${cur.getFullYear()}-${String(cur.getMonth()+1).padStart(2,"0")}`; out[k]=(out[k]||0)+1; cur.setDate(cur.getDate()+1); g++; } Object.keys(out).forEach(k=>{ out[k]=goal*out[k]/td; }); return out; };
+                  const segMonthSplit = (a,b,goal) => { const out={}; const [ay,am,ad]=a.split("-").map(Number),[by,bm,bd]=b.split("-").map(Number); const start=new Date(ay,am-1,ad),end=new Date(by,bm-1,bd); const td=Math.round((end-start)/86400000)+1; if(td<=0) return out; const cur=new Date(start); let g=0; while(cur<=end&&g<2000){ const mi=cur.getMonth(); out[mi]=(out[mi]||0)+1; cur.setDate(cur.getDate()+1); g++; } Object.keys(out).forEach(k=>{ out[k]=goal*out[k]/td; }); return out; };
                   const applySegments = (segs) => {
                     const valid = segs.filter(s=>s.start && s.end && s.end>=s.start && (parseInt((s.goal||"").toString().replace(/[,\s]/g,""))||0)>0);
                     if(valid.length){ const starts=valid.map(s=>s.start).sort(), ends=valid.map(s=>s.end).sort(); set("startDate",starts[0]); set("endDate",ends[ends.length-1]); }
-                    const byYm={}; let total=0;
-                    valid.forEach(s=>{ const gg=parseInt((s.goal||"").toString().replace(/[,\s]/g,""))||0; total+=gg; const sp=segMonthSplit(s.start,s.end,gg); Object.keys(sp).forEach(k=>{ byYm[k]=(byYm[k]||0)+sp[k]; }); });
+                    const byMonth={}; let total=0;
+                    valid.forEach(s=>{ const gg=parseInt((s.goal||"").toString().replace(/[,\s]/g,""))||0; total+=gg; const sp=segMonthSplit(s.start,s.end,gg); Object.keys(sp).forEach(k=>{ byMonth[k]=(byMonth[k]||0)+sp[k]; }); });
                     let note1="";
-                    if(valid.length){ const starts=valid.map(s=>s.start).sort(), ends=valid.map(s=>s.end).sort(); const order=flightMonthsList(starts[0],ends[ends.length-1]); note1=buildScheduleNote(order,mo=>Math.round(byYm[mo.ym]||0)).note; set("goal", `${_exactKs(Math.round(total))}`); }  /* goal box = number only; dates live in the Start/End fields (the user) */
+                    if(valid.length){ const starts=valid.map(s=>s.start).sort(), ends=valid.map(s=>s.end).sort(); const order=flightMonthIdxs(starts[0],ends[ends.length-1]); note1=order.filter(i=>byMonth[i]>0).map(i=>`${fmtKs(Math.round(byMonth[i]))} ${MONF[i]}`).join(" "); set("goal", `${fmtKs(Math.round(total))}`); }  /* goal box = number only; dates live in the Start/End fields (the user) */
                     set("note1", note1);
                     set("flightSegments", valid.map(s=>({start:s.start,end:s.end,goal:String(parseInt((s.goal||"").toString().replace(/[,\s]/g,""))||0)})));
                   };
@@ -13258,8 +13178,8 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
       const dCur = resolveMetrics(c,"mtd")||{};
       const curVal = isMoney ? (parseFloat(dCur.spend)||0) : mk==="views" ? (parseInt(dCur.videoViews)||0) : (parseInt(dCur.impressions)||0);
       const goalForMonth = (mo)=>{
-        const g = parseMonthlyGoal(c.note1, mo);   // "YYYY-MM" → year-aware; 0 = scheduled off
-        if (g != null) return g;
+        const g = parseMonthlyGoal(c.note1, parseInt(mo.slice(5,7))-1);
+        if (g != null && g > 0) return g;
         const [y,m] = mo.split("-").map(Number);
         return proratedMonthlyGoalFromTotal(parseGoalNumber(c.goal), c.startDate, c.endDate, new Date(y, m-1, 15)) || 0;
       };
@@ -15620,15 +15540,11 @@ function calcMonthlyRevenue(c, monthIdx, monthDate) {
   // Non-YT platforms always bill CPM; YT needs an explicit dealType
   const effectiveDt = dealBasis(c);  // explicit dealType wins; else YouTube→CPV, others→CPM
   if (!effectiveDt) return null;
-  // Resolve by "YYYY-MM" when the caller knows the year (monthDate), so a flight running the same month
-  // in two years bills the right one; otherwise the legacy month index.
-  let goal = parseMonthlyGoal(c.note1, monthDate ? ymOfDate(monthDate) : monthIdx);
+  let goal = parseMonthlyGoal(c.note1, monthIdx);
   // FLIGHT fallback: a date-flighted campaign may have NO per-month goal in Note 1 (the flight lives in
   // `flightSegments` + a total `goal` string). Prorate the total across THIS month by day-share — the
   // same fallback pacing/computeDailyTarget already use — so revenue books instead of reading $0. Without
   // this, switching a campaign to By-dates (which can leave Note 1 blank) zeroed its Revenue-tab number.
-  // A schedule returning 0 means the campaign is off that month: no revenue, and no proration over it.
-  if (goal === 0) return null;
   if ((!goal || goal <= 0) && c.goal) {
     const md = monthDate || new Date(new Date().getFullYear(), (monthIdx != null ? monthIdx : new Date().getMonth()), 1);
     goal = proratedMonthlyGoalFromTotal(parseGoalNumber(c.goal), c.startDate, c.endDate, md);
