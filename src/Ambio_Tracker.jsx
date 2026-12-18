@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/17/2026d";
+const APP_VERSION = "v12/18/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -1140,6 +1140,104 @@ function acronymAgree(aName, bName){
   return acronymHit(_leadTok(ambioClientRaw(aName)), ambioClientRaw(bName))
       || acronymHit(_leadTok(ambioClientRaw(bName)), ambioClientRaw(aName));
 }
+// ── PROGRAM SEGMENT ────────────────────────────────────────────────────────────────────────────────────────
+// Ambio splits one school's programs two different ways: sometimes a separate ad account
+// ("Ambio_Old Dominion University (Graduate)"), sometimes the SAME account with the split living only in the
+// campaign name — SUNY Brockport carries Undergrad / UG Adult / Graduate / Transfer on one account (16
+// campaigns), Oklahoma State carries Enrollment-DFW / OK / OOS / Branding (16). Those programs have their own
+// budgets and flight dates, so landing Grad spend on an Undergrad campaign wrecks both lines' pacing even
+// though the school is right. The discriminator is the PARENTHETICAL, minus the term code — and the strict
+// school test below deliberately DELETES parentheses, so it reads all 16 Brockport campaigns as one school.
+// segOf() recovers that program tag as a canonical token set.
+const _SEG_SYN = { undergrad:"ug", undergraduate:"ug", ugrad:"ug", grad:"graduate", masters:"graduate", oo:"oos" };
+function segOf(name){
+  const base = ambioClientRaw(name);                       // drop the " - Tactic" tail
+  const parens = base.match(/\(([^)]*)\)/g) || [];
+  if(!parens.length) return "";
+  return parens.map(p=>p.slice(1,-1))
+    .join(" ")
+    // strip the season+year code so "(UG W26)" reduces to the program "ug", not "ug w26"
+    .replace(/(?:^|[\s,_/-])(fall|winter|summer|spring|fa|wi|su|sp|f|w)\s*['’]?\s*\d{2,4}(?=$|[\s,_/-])/ig," ")
+    .replace(/&/g," and ")
+    .replace(/[^A-Za-z0-9\s]/g," ")
+    .toLowerCase().split(/\s+/).filter(Boolean)
+    .filter(w=>!/^\d+$/.test(w))                           // drop bare years / ranges ("Engineering 26-27" → engineering)
+    .filter(w=>!["and","the","of","for"].includes(w))
+    .map(w=>_SEG_SYN[w]||w)
+    .sort().join(" ");
+}
+// A hard conflict ONLY when both sides name a program and they share NOTHING. Same conservative shape as
+// termConflict: one side silent → no conflict. Sharing a token clears it, which is what keeps the two benign
+// patterns in Austin's data quiet — a typo ("Travel & Tourism" vs the campaign's "Travel & Toursim") still
+// shares "travel", and an extra year range ("Engineering 26-27" vs "Engineering") reduces to the same token.
+// "Graduate" vs "Transfer", "MBA" vs "UG", "Enrollment-OOS" vs "Branding" share nothing → flagged.
+function segConflict(a, b){
+  const A = segOf(a), B = segOf(b);
+  if(!A || !B || A === B) return false;
+  const AS = A.split(" "), BS = B.split(" ");
+  return !AS.some(w=>BS.includes(w));
+}
+// ── CLIENT ACCOUNT BOUNDARY ────────────────────────────────────────────────────────────────────────────────
+// The spend sheet has no campaign-ID column, so identity is only (Ad Account Name + Campaign Name). The
+// campaign name is where every inconsistency lives — initials (MSMU, BLC, ND), term tags, abbreviations — but
+// the AD ACCOUNT is curated by Ambio, one per school, and is clean. Every real mis-map found in the 346-mapping
+// audit crossed an account boundary (BLC→Eckerd, MSMU→Wayne, ODU Graduate→ODU OOS) and every false alarm stayed
+// inside one account, so this is the single most reliable client signal available. Scored, not absolute: the
+// account may spell the school out where the campaign abbreviates it ("Old Dominion University" vs "ODU"), so
+// an acronym bridge counts as full agreement. Returns 0..1; 0 means the account and the campaign name have no
+// significant word and no initials in common.
+function accountAgreement(accountRaw, campaignName){
+  const acct = String(accountRaw||"").replace(/^(ambio|amb|recrue)[_\s\-]+/i,"").trim();
+  if(!acct) return 1;                                      // no account column → nothing to check, never block
+  // The ACCOUNT carries a program tag too — "Ambio_Old Dominion University (Graduate)" vs plain
+  // "Ambio_Old Dominion University" are two separate books of business for one university. Checking the
+  // campaign against the bare school name would read them as identical, which is precisely how $52k of ODU
+  // Graduate spend ended up pointed at ODU (OOS). Skip a parenthetical that is just the school's own
+  // abbreviation — "(FIT)", "(MIT)" name no program.
+  const acctSeg = segOf(acct);
+  if(acctSeg && !(acctSeg.split(" ").length===1 && acronymHit(acctSeg.toUpperCase(), acct))){
+    if(segConflict(acct, campaignName)) return 0;
+  }
+  const stop = new Set(["of","the","and","at","for","a","an","in","on","to","university","college","school","univ","the"]);
+  const toks = s => String(s||"").replace(/\([^)]*\)/g," ").replace(/&/g," and ").replace(/'s\b/gi," ")
+    .replace(/[^A-Za-z0-9\s]/g," ").toLowerCase().split(/\s+/).filter(Boolean)
+    .filter(w=>!stop.has(w) && !/^\d+$/.test(w));
+  const A = toks(acct), B = toks(ambioClientRaw(campaignName));
+  if(!A.length || !B.length) return 1;                     // can't judge → don't block
+  const shared = A.filter(w=>B.includes(w)).length;
+  const wordScore = shared / Math.min(A.length, B.length);
+  if(wordScore > 0) return wordScore;
+  // No shared word — the campaign may simply abbreviate the account ("ODU" ↔ "Old Dominion University").
+  // Two gaps made a first cut of this reject 8 LEGITIMATE mappings, which is worse than the problem it solves:
+  //   • _leadTok takes everything before the first dash, so a campaign that merely STARTS with the acronym
+  //     ("WCU Fall 2026 Market Expansion - $50k") yields "WCUFallMarketExpansion" and never matches.
+  //   • Plain initials can't see a conventional abbreviation that carries an extra letter: UGA has no "A" in
+  //     the initials of "University of Georgia".
+  // So also try the campaign's FIRST token as an abbreviation, and accept a short all-caps token whose letters
+  // appear in order within the account's significant words — gated on the first letters agreeing, which is what
+  // keeps it honest: WCU→Western Carolina ✓ and UGA→University of Georgia ✓, while BLC→Eckerd (B≠E) and
+  // MSMU→Wayne State (M≠W) are still rejected.
+  const cRaw = ambioClientRaw(campaignName);
+  const cands = [ _leadTok(cRaw), (cRaw.trim().split(/\s+/)[0]||"").replace(/[^A-Za-z]/g,"") ];
+  // Walk the account's letters WITH "university"/"college" kept: those words are stopwords for scoring, but
+  // conventional abbreviations are built from them — the U in UGA is University, so filtering it out left the
+  // leading letter as Georgia's "g" and rejected a correct mapping.
+  const letters = String(acct).replace(/\([^)]*\)/g," ").replace(/[^A-Za-z]/g,"").toLowerCase();
+  const subseq = (abbr)=>{
+    const a = abbr.toLowerCase();
+    if(a.length<2 || a.length>5) return false;
+    if(!letters || a[0] !== letters[0]) return false;      // must share the leading letter
+    let i = 0; for(const ch of letters){ if(ch === a[i]) i++; if(i === a.length) return true; }
+    return false;
+  };
+  for(const cand of cands){
+    if(!cand) continue;
+    if(acronymHit(cand, acct)) return 1;
+    if(cand === cand.toUpperCase() && subseq(cand)) return 1;
+  }
+  if(acronymHit(_leadTok(acct), cRaw)) return 1;
+  return 0;
+}
 // STRICT same-school test, used ONLY to decide whether a PAUSED sheet line belongs to a campaign you run.
 // The ordinary fuzzy is deliberately loose (it has a human reviewing it), but here a loose score silently
 // ADDS rows to the list, and a substring is enough to fool it: "USI" scores against "Purdue B-USI-ness",
@@ -1150,6 +1248,7 @@ function acronymAgree(aName, bName){
 // miss just means that line still needs activating in TVsci, while a false pass puts a stranger's school
 // in your review list.
 function sameSchoolStrict(aName, bName){
+  if(segConflict(aName, bName)) return false;   // right school, WRONG program (Brockport Graduate ✗ Transfer)
   const toks = s => String(s||"")
     .replace(/\([^)]*\)/g," ")        // drop (F26)/(Tippie)-style tags before comparing
     .replace(/&/g," and ")
@@ -1170,14 +1269,21 @@ function sameSchoolStrict(aName, bName){
 // name: parenthetical codes "(F26)" "(SU26)" "(Fall 26)", spelled-out "Fall 2026"/"Summer '26", or a bare two-
 // letter code "SU26"/"SP2026". Single-letter F/W are only honored INSIDE parens (Austin's format) — unparen'd
 // single letters are too ambiguous. Returns e.g. "FALL26" or null when no term is present.
+const _SEASON_WORD = { fall:"FALL", fa:"FALL", f:"FALL", winter:"WINTER", wi:"WINTER", w:"WINTER", summer:"SUMMER", su:"SUMMER", spring:"SPRING", sp:"SPRING" };
 function termOf(name){
   const s = String(name||"");
-  const SEASON = { fall:"FALL", fa:"FALL", f:"FALL", winter:"WINTER", wi:"WINTER", w:"WINTER", summer:"SUMMER", su:"SUMMER", spring:"SPRING", sp:"SPRING" };
-  let m = s.match(/\(\s*(fall|winter|summer|spring|fa|wi|su|sp|f|w)\s*['’]?\s*(\d{2,4})\s*\)/i)   // (F26) (SU26) (Fall 26)
-       || s.match(/\b(fall|winter|summer|spring)\s*['’]?\s*(20\d{2}|\d{2})\b/i)                    // Fall 2026 / Summer '26
+  // A parenthetical often carries BOTH the program and the term — "(UG W26)", "(Tippie F26)", "(UG Adult W26)" —
+  // so scan INSIDE each paren for a season+year token instead of demanding the term be the whole tag. Without
+  // this the season guard was silently blind on exactly the compound names Wayne State uses.
+  const parens = s.match(/\(([^)]*)\)/g) || [];
+  for(const p of parens){
+    const m = p.slice(1,-1).match(/(?:^|[\s,_/-])(fall|winter|summer|spring|fa|wi|su|sp|f|w)\s*['’]?\s*(\d{2,4})(?=$|[\s,_/-])/i);
+    if(m){ const seas = _SEASON_WORD[m[1].toLowerCase()]; if(seas) return seas + (m[2].length>=4 ? m[2].slice(-2) : m[2]); }
+  }
+  let m = s.match(/\b(fall|winter|summer|spring)\s*['’]?\s*(20\d{2}|\d{2})\b/i)                    // Fall 2026 / Summer '26
        || s.match(/\b(fa|wi|su|sp)(\d{2,4})\b/i);                                                    // SU26 / SP2026
   if(!m) return null;
-  const seas = SEASON[m[1].toLowerCase()]; if(!seas) return null;
+  const seas = _SEASON_WORD[m[1].toLowerCase()]; if(!seas) return null;
   const yr = m[2].length>=4 ? m[2].slice(-2) : m[2];
   return seas + yr;
 }
@@ -1186,6 +1292,19 @@ function termOf(name){
 function termConflict(a, b){
   const ta = termOf(a), tb = termOf(b);
   return !!(ta && tb && ta !== tb);
+}
+// The same question asked against the campaign's FLIGHT DATES instead of its name, which is what the spend
+// engine has always used to decide whether a line counts (tvsciLineSeasonFits). The name-only test produced a
+// permanent false alarm: Manor College's "- Fall 2026 -" campaigns actually fly 11/19/26 → 5/19/27, so a
+// "(W26)" line reads as WINTER26 vs FALL26 and flags red forever — mapping it never cleared the badge, because
+// it is recomputed from the two names on every render, and termConflict ALSO blocked the auto-match, so those
+// rows could never re-map on their own. Dates are ground truth; the name is just a label. Falls back to the
+// name comparison only when the campaign has no usable flight window.
+function termConflictWithFlight(lineName, camp){
+  if(!camp || !termOf(lineName)) return false;
+  const s = String(camp.startDate||"").slice(0,10), e = String(camp.endDate||"").slice(0,10);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(s) && /^\d{4}-\d{2}-\d{2}$/.test(e)) return !tvsciLineSeasonFits(lineName, s, e);
+  return termConflict(lineName, camp.campaignName);
 }
 // Match one Ambio TVsci (Spend/Daily) row to a tracker campaign. Client (fuzzy) + normalized tactic, with the
 // Ad-Account FULL client name as a fallback for abbreviated campaign names, PLUS an acronym pass so a file
@@ -1204,16 +1323,23 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
   const sAccountPlus = subTokens.length
     ? (sAccount + " " + subTokens.join(" ")).toLowerCase().replace(/[^a-z0-9]+/g," ").replace(/\s+/g," ").trim()
     : sAccount;
+  const sSeg = segOf(rawName);   // the row's program tag (UG / Graduate / Enrollment-OOS …), term code removed
+  // HARD BOUNDARIES, applied in every pass below. A name fuzzy is loose enough to cross a client (BLC scored
+  // onto Eckerd, MSMU onto Wayne State); these two can't be talked out of it by a high score.
+  const blocked = (c) => segConflict(rawName, c.campaignName)                  // right school, wrong program
+                      || accountAgreement(accountRaw, c.campaignName) <= 0;    // wrong client account entirely
   const scorePass = (sc)=>{
     let bId="", bSc=0, ti=false;
     cands.forEach(c=>{
       const cT = ambioTactic(c.campaignName);
       if(sTactic && cT && sTactic !== cT) return;
-      if(termConflict(rawName, c.campaignName)) return;   // never cross seasons (Fall file ✗ Summer campaign)
+      if(termConflictWithFlight(rawName, c)) return;   // never cross seasons — judged on the campaign's actual flight
+      if(blocked(c)) return;
       let s = fz(sc, ambioClient(c.campaignName));
       if(s < 0.55) return;
       if(sTactic && cT && sTactic === cT) s = Math.min(1, s + 0.12);
       if(sTerm && termOf(c.campaignName)===sTerm) s = Math.min(1, s + 0.2);   // exact (W26/F26) term match wins
+      if(sSeg && segOf(c.campaignName)===sSeg) s = Math.min(1, s + 0.15);     // exact program match (UG→UG, not UG→MBA)
       if(c.archivedDate) s -= 0.1;                                            // prefer an active twin over a just-archived one
       if(s > bSc){ bSc=s; bId=String(c.id); ti=false; }
       else if(s===bSc && String(c.id)!==bId){ ti=true; }
@@ -1236,6 +1362,7 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
       const cT = ambioTactic(c.campaignName);
       if(sTactic && cT && sTactic !== cT) return;
       if(termOf(c.campaignName) !== sTerm) return;                       // must share the exact season+year
+      if(blocked(c)) return;                                             // same term is NOT licence to cross client/program
       const cClient = ambioClient(stripParen(c.campaignName));
       const s = Math.max(fz(gClient, cClient), sAccountPlus ? fz(sAccountPlus, cClient) : 0);
       if(!(s >= 0.34 || acronymHit(lead, ambioClientRaw(c.campaignName)))) return;   // plausible same-client (a shared "w26" alone can't pass)
@@ -1256,7 +1383,8 @@ function matchTVsciRow(rawName, accountRaw, cands, fz){
       cands.forEach(c=>{
         const cT = ambioTactic(c.campaignName);
         if(sTactic && cT && sTactic !== cT) return;
-        if(termConflict(rawName, c.campaignName)) return;   // season guard applies to the initials pass too
+        if(termConflictWithFlight(rawName, c)) return;      // season guard applies to the initials pass too
+        if(blocked(c)) return;                              // and so do the client-account / program boundaries
         if(!acronymHit(target, ambioClientRaw(c.campaignName))) return;   // suffix/possessive-tolerant (MSMU ↔ Mount St. Mary's)
         let s = 0.7;
         if(subStr){ const cSub = ((ambioClientRaw(c.campaignName).match(/\(([^)]+)\)/)||[])[1]||"").toLowerCase(); s = cSub ? (0.55 + 0.4*fz(subStr, cSub)) : 0.66; }
@@ -17970,6 +18098,22 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // file's own order is preserved. Rendering keeps each row's ORIGINAL index for all state lookups.
   const [rowOrder,     setRowOrder]     = React.useState(null);   // [origIdx, …] or null (= file order)
   const [ambiguousMatch, setAmbiguousMatch] = React.useState({}); // fileRowIdx -> {base,count,program} for a multi-program-client auto-match (confirm it's the right program)
+  // "✓ checked, it's fine" — the escape hatch for a flag the data can't settle on its own. Keyed to the exact
+  // LINE + CAMPAIGN + FLAG, so it goes quiet for that one pairing only: re-point the row, rename the campaign,
+  // or hit a different kind of flag and it speaks up again. Same signature-keyed approach the Pacing alerts
+  // use, and the reason it's keyed rather than a blanket "hide warnings" — a dismissal must never outlive the
+  // thing it was dismissing, or a real mis-map inherits someone else's silence.
+  const qciOkKey = "campaign-tracker-qci-verified";
+  const [qciVerified, setQciVerified] = React.useState(()=>{
+    try { return new Set(JSON.parse(localStorage.getItem(qciOkKey)||"[]")); } catch { return new Set(); }
+  });
+  const okSig = (lineName, campId, kind) => `${kind}::${String(campId)}::${String(lineName||"").trim().toLowerCase()}`;
+  const isVerifiedOk = (lineName, campId, kind) => qciVerified.has(okSig(lineName, campId, kind));
+  function markVerifiedOk(lineName, campId, kind){
+    const next = new Set(qciVerified); next.add(okSig(lineName, campId, kind));
+    setQciVerified(next);
+    try { localStorage.setItem(qciOkKey, JSON.stringify([...next])); } catch {}
+  }
   // Flag auto-matches onto a client that runs MULTIPLE sub-programs (Alvernia University UG / MBA / Grad &
   // Adult, SUNY Brockport Undergrad / Transfer / Graduate …) — the fuzzy match can silently pick the WRONG
   // program, a mistake that's easy to miss at scale (Austin: "10 Alvernia campaigns, UG vs Graduate could
@@ -18011,8 +18155,20 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         // trusted unless the names share nothing (<=0), while a fresh auto-match is flagged on a merely
         // weak name (<0.45). Using only the <=0 rule here left the fresh weak-name rows (St Ambrose, UMD
         // Engineering, Carroll CC) sorted by confidence and buried 120+ rows down while wearing a ⚠ badge.
-        const agree = nameAgreement(label, camp.campaignName);
-        if(termConflict(label, camp.campaignName) || (isMem ? agree <= 0 : agree < 0.45)) return 0;
+        // Keep this in lockstep with the badges at render, or a flagged row wears a ⚠ while sorted to the
+        // bottom. For TVsci rows the curated Ad Account is the signal (8 flags, 8 real); the name fuzzy is
+        // only consulted when there's no account column, so its false alarms no longer crowd the top.
+        const acct = rows[i] ? String(rows[i]["Ad Account Name"]||rows[i]["Advertiser Name"]||"").trim() : "";
+        const haveAcct = (_src==="TVsci Spend" || _src==="TVsci Daily") && !!acct;
+        const okd = (k)=>isVerifiedOk(label, camp.id, k);   // a "✓ ok" row must not keep hogging the top
+        if(termConflictWithFlight(label, camp) && !okd("term")) return 0;
+        if(segConflict(label, camp.campaignName) && !okd("prog")) return 0;
+        if(haveAcct){
+          if(accountAgreement(acct, camp.campaignName) <= 0 && !okd("acct")) return 0;
+        } else {
+          const agree = nameAgreement(label, camp.campaignName);
+          if((isMem ? agree <= 0 : agree < 0.45) && !okd("name")) return 0;
+        }
       }
       const c = conf[i];
       if(!isMem && c !== undefined && c < 1.0) return 2;          // fuzzy auto-match → below unmapped
@@ -19595,6 +19751,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     const memMap={};   // ONLY rows restored from saved memory (steps 1+2) — drives the purple "remembered" check
     let savedCount=0;
     let autoCount=0;
+    let staleMemCount=0;   // remembered mappings whose campaign no longer exists (see Step 1)
 
     // Respect the user's platform selection (the IG/FB/… buttons) for MEMORY matches too — not just the
     // auto-match in Step 3. A Meta export covers FB/FBV/IG, so without this a remembered FB/FBV row would
@@ -19608,10 +19765,18 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
 
     // Step 1: per-name memory (reliable — persists across different file exports)
     // For TradeDesk: lookupMemory uses advertiser name (stable). For others: uses campaign name.
+    // A remembered id can point at a campaign that no longer exists — deleted, or re-created so it got a
+    // NEW id (re-booking a flight does exactly that). Trusting it is worse than having no memory at all:
+    // the id resolves to nothing, so the line's spend has nowhere to land and silently stays $0 while the
+    // row still *looks* settled, and Apply writes the dead id straight back — the loop that makes a line
+    // "ask to be mapped" every single check-in. Treat a dead pointer as no memory: the row falls through
+    // to auto-match below, and applying overwrites the stale entry with a live one.
     rows.forEach((row,i)=>{
       const csvName=getCampName(row,source);
       const rememberedId=platformMatchesSource(redirectToActiveTwin(lookupMemory(source,csvName,row)),source);
-      if(rememberedId && passesQciPlatform(rememberedId)){ initMap[i]=rememberedId; savedCount++; memMap[i]=rememberedId; }
+      const resolves = rememberedId && fullPool.find(c=>String(c.id)===String(rememberedId));
+      if(rememberedId && !resolves) staleMemCount++;
+      if(rememberedId && resolves && passesQciPlatform(rememberedId)){ initMap[i]=rememberedId; savedCount++; memMap[i]=rememberedId; }
       else initMap[i]="";
     });
 
@@ -19803,10 +19968,13 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     setRowOrder(computeRowOrder(rows, initMap, initConf, memMap, source));
     setConfirmApplyPending(false);
     const hiddenNote = dspHiddenLowImpr>0 ? ` · 🚫 ${dspHiddenLowImpr} row${dspHiddenLowImpr!==1?"s":""} under 100 impr hidden` : "";
-    if(savedCount>0 && autoCount>0) setSavedMsg(`✓ ${savedCount} remembered · ⚡ ${autoCount} auto-matched · ${totalMatched}/${rows.length} total${hiddenNote}`);
-    else if(savedCount>0) setSavedMsg(`✓ ${savedCount} of ${rows.length} remembered from past sessions${hiddenNote}`);
-    else if(autoCount>0) setSavedMsg(`⚡ Auto-matched ${autoCount} of ${rows.length} — review and apply to save for next time${hiddenNote}`);
-    else if(hiddenNote) setSavedMsg(`Loaded ${rows.length} row${rows.length!==1?"s":""}${hiddenNote}`);
+    // Say it out loud when a remembered mapping pointed at a campaign that's gone: otherwise the row just
+    // silently reappears as "needs mapping" and the only visible symptom is a line stuck at $0.
+    const staleNote = staleMemCount>0 ? ` · ♻️ ${staleMemCount} saved mapping${staleMemCount!==1?"s":""} pointed at a deleted campaign — re-matched below, apply to fix` : "";
+    if(savedCount>0 && autoCount>0) setSavedMsg(`✓ ${savedCount} remembered · ⚡ ${autoCount} auto-matched · ${totalMatched}/${rows.length} total${hiddenNote}${staleNote}`);
+    else if(savedCount>0) setSavedMsg(`✓ ${savedCount} of ${rows.length} remembered from past sessions${hiddenNote}${staleNote}`);
+    else if(autoCount>0) setSavedMsg(`⚡ Auto-matched ${autoCount} of ${rows.length} — review and apply to save for next time${hiddenNote}${staleNote}`);
+    else if(hiddenNote||staleNote) setSavedMsg(`Loaded ${rows.length} row${rows.length!==1?"s":""}${hiddenNote}${staleNote}`);
     setView("split");
   }
 
@@ -20848,13 +21016,35 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                 // Weak-name guard: the file row barely resembles the campaign it points to (and it's not an
                 // initials match). Flags a WRONG mapping even when it was remembered — e.g. MSMU→Wayne State,
                 // which otherwise sits as a clean ✓ with no %. Only when there's no low-conf/program flag already.
-                const nameWeak = !!assigned && !!assignedCamp && (isMemory
+                // CLIENT ACCOUNT / PROGRAM guards. Measured against all 301 live mappings, the account
+                // boundary flags 8 and every one is a real mis-map ($57,082 of it), while the name fuzzy
+                // flagged 16 — half of them fine (ND F26→Notre Dame, Manor College, NW Qatar). A warning you
+                // learn to ignore is worse than no warning, so for TVsci rows (the only source with a curated
+                // Ad Account column) the account check REPLACES the name guess; the fuzzy stays as the
+                // fallback for sources that have no account to check.
+                const _acctRaw = row ? String(row["Ad Account Name"]||row["Advertiser Name"]||"").trim() : "";
+                const _isTvsci = fileSource==="TVsci Spend" || fileSource==="TVsci Daily";
+                const _haveAcct = _isTvsci && !!_acctRaw;
+                const _okd = (kind) => !!assignedCamp && isVerifiedOk(name, assignedCamp.id, kind);
+                const okBtn = (kind) => (
+                  <button onClick={(e)=>{ e.stopPropagation(); markVerifiedOk(name, assignedCamp.id, kind); }}
+                    title={`I checked this — the mapping is correct. Hides this one flag for THIS line → campaign pairing only. Re-point the row or rename the campaign and it comes back.`}
+                    style={{fontSize:8,fontWeight:800,color:_lm?"#047857":"#00d48a",background:"transparent",
+                      border:`1px solid ${_lm?"#a7f3d0":"#065f46"}`,borderRadius:3,padding:"0 3px",
+                      cursor:"pointer",flexShrink:0,lineHeight:1.5}}>✓ ok</button>
+                );
+                const acctMismatch = !!assigned && !!assignedCamp && _haveAcct && !_okd("acct")
+                  && accountAgreement(_acctRaw, assignedCamp.campaignName) <= 0;
+                const progMismatch = !!assigned && !!assignedCamp && !acctMismatch && !_okd("prog")
+                  && segConflict(name, assignedCamp.campaignName);
+                const nameWeak = !!assigned && !!assignedCamp && !_haveAcct && !_okd("name") && (isMemory
                   ? nameAgreement(name, assignedCamp.campaignName) <= 0   // remembered → only a TOTAL mismatch (MSMU→Wayne)
                   : nameAgreement(name, assignedCamp.campaignName) < 0.45); // fresh auto-match → flag a weak name
                 // Season clash: this row's file name and the campaign it points to name DIFFERENT terms
                 // (Fall vs Summer vs Winter, or different years) — a line about to cross seasons. Shown even on
                 // a remembered mapping, since a stale cross-term mapping is exactly what we want to catch.
-                const termMismatch = !!assigned && !!assignedCamp && termConflict(name, assignedCamp.campaignName);
+                const termMismatch = !!assigned && !!assignedCamp && !_okd("term")
+                  && termConflictWithFlight(name, assignedCamp);
                 // "↪ moved here" flag: the campaign this row maps to has a saved record that a line of THIS
                 // name was reassigned onto it before (via the Pacing "move metrics" fix). Surfaced so you can
                 // confirm the mapping stuck instead of silently re-mapping to the wrong campaign each time.
@@ -20865,9 +21055,9 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                   <div key={i}
                     onClick={isPickTarget ? ()=>{ assignRow(i, String(leftPickCampId)); setLeftPickCampId(null); } : undefined}
                     style={{borderBottom:`1px solid ${_lm?"#e2f0ea":"#081312"}`,
-                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):termMismatch?(_lm?"#fef2f2":"#1a0606"):(isLowConf||nameWeak)?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
+                      background:isPickTarget?(_lm?"#fffbeb":"#1a1000"):(termMismatch||acctMismatch)?(_lm?"#fef2f2":"#1a0606"):(isLowConf||nameWeak||progMismatch)?(_lm?"#fff7ed":"#100800"):assigned?(_lm?"#ddf2ea":"#001a0e"):isUnmatched?(_lm?"#fffbeb":"#130b00"):"transparent",
                       cursor:isPickTarget?"pointer":"default",
-                      outline:isPickTarget?"1px solid #f59e0b40":termMismatch?"1px solid #ef444455":(isLowConf||nameWeak)?"1px solid #f59e0b20":"none"}}>
+                      outline:isPickTarget?"1px solid #f59e0b40":(termMismatch||acctMismatch)?"1px solid #ef444455":(isLowConf||nameWeak||progMismatch)?"1px solid #f59e0b20":"none"}}>
                     <div style={{display:"flex",alignItems:"center",gap:6,padding:"6px 20px 6px 10px"}}>
                       <div style={{flex:1,minWidth:0}}>
                         <div style={{display:"flex",alignItems:"center",gap:4}}>
@@ -20887,7 +21077,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                               {Math.round(rowConf*100)}%
                             </span>
                           )}
-                          {isMemory&&!nameWeak&&!termMismatch&&(
+                          {isMemory&&!nameWeak&&!termMismatch&&!acctMismatch&&!progMismatch&&(
                             <span title="Remembered from a previous session"
                               style={{fontSize:9,color:"#b6cfcc",flexShrink:0}}>✓</span>
                           )}
@@ -20900,13 +21090,25 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                               style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ confirm program ({ambiguousMatch[i].count})</span>
                           )}
                           {termMismatch&&(
-                            <span title={`SEASON CLASH — the file row "${name}" (${termOf(name)}) is pointing at "${assignedCamp.campaignName}" (${termOf(assignedCamp.campaignName)}). That's a different term. Re-point it to the matching-season campaign before applying, or this spend lands on the wrong flight.`}
-                              style={{fontSize:9,fontWeight:800,color:"#fff",background:_lm?"#dc2626":"#b91c1c",border:`1px solid ${_lm?"#dc2626":"#ef4444"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ {termOf(name)} vs {termOf(assignedCamp.campaignName)}</span>
+                            <span title={`SEASON CLASH — the file row "${name}" (${termOf(name)}) is pointing at "${assignedCamp.campaignName}", whose flight runs ${fmtDate(assignedCamp.startDate)}–${fmtDate(assignedCamp.endDate)}. That term doesn't overlap this flight, so the spend would land on the wrong one. Re-point it, or hit "✓ ok" if you've checked it.`}
+                              style={{fontSize:9,fontWeight:800,color:"#fff",background:_lm?"#dc2626":"#b91c1c",border:`1px solid ${_lm?"#dc2626":"#ef4444"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ {termOf(name)}{termOf(assignedCamp.campaignName)?` vs ${termOf(assignedCamp.campaignName)}`:" off-flight"}</span>
                           )}
+                          {termMismatch&&okBtn("term")}
+                          {acctMismatch&&(
+                            <span title={`WRONG CLIENT ACCOUNT — this line is in Ambio's "${_acctRaw.replace(/^Ambio_/,"")}" ad account, but it's pointing at "${assignedCamp.campaignName}". Those are different clients (or different separately-billed programs), so this spend is landing on the wrong campaign. Re-point it before applying.`}
+                              style={{fontSize:9,fontWeight:800,color:"#fff",background:_lm?"#dc2626":"#b91c1c",border:`1px solid ${_lm?"#dc2626":"#ef4444"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ different client</span>
+                          )}
+                          {acctMismatch&&okBtn("acct")}
+                          {progMismatch&&!termMismatch&&(
+                            <span title={`DIFFERENT PROGRAM — the file row "${name}" and "${assignedCamp.campaignName}" name different programs for the same school. Programs have their own budgets and flight dates, so this would skew both lines' pacing. Verify before applying.`}
+                              style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ different program</span>
+                          )}
+                          {progMismatch&&!termMismatch&&okBtn("prog")}
                           {nameWeak&&!termMismatch&&!isLowConf&&!ambiguousMatch[i]&&(
                             <span title={`The file name "${name}" doesn't look like "${assignedCamp.campaignName}" — this mapping may be wrong (even if remembered). Verify before applying.`}
                               style={{fontSize:9,fontWeight:800,color:_lm?"#b45309":"#fbbf24",background:_lm?"#fffbeb":"#1f1400",border:`1px solid ${_lm?"#fcd34d":"#f59e0b55"}`,borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ verify name</span>
                           )}
+                          {nameWeak&&!termMismatch&&!isLowConf&&!ambiguousMatch[i]&&okBtn("name")}
                         </div>
                         <div style={{fontSize:9,color:_lm?"#97bab6":"#8fbfb6",marginTop:1,display:"flex",gap:8}}>
                           <span>{m.impressions.toLocaleString()} impr</span>
