@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026d";
+const APP_VERSION = "v12/18/2026e";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -12447,7 +12447,12 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // so the ✕ was being clipped at the right edge. The 30px comes OFF the name column's MINIMUM (it's the
   // flex column, so it still soaks up all the spare width on a wide screen — there was slack after the
   // campaign names) rather than being added to the table, which keeps the overall min width the same.
-  const GRID = "minmax(250px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 84px 90px 68px 76px 76px 62px 148px";
+  // Name column 250→400px (+60%), the same measured pass as GRID_SPEND below but over all 460 Metrics
+  // rows: platform 72/40, gap 84/52, need/day 84/37, yest 104/44, daily bud 84/36, CTR 90/66,
+  // clicks 68/26, CPM 76/54, budget 76/43, freq 62/11 (freq is "—" on every row today). Each trimmed
+  // to its widest real value plus a buffer; GOAL is left at 80 because a 7-digit goal would need ~74.
+  // Fixed total 1152→1002, so the table's min width (1720) is unchanged and nothing else reflows.
+  const GRID = "minmax(400px,1.4fr) 50px 240px 80px 124px 70px 66px 92px 66px 80px 52px 68px 62px 44px 148px";
   // 💲 Spend view (Ambio Spend Report / TVsci sync) — same flight table, spend columns only: the quality
   // metrics (CTR/VCR, Clicks, CPM/CPV, the total-Budget column, Freq) are dropped so it's a clean read of
   // pacing vs budget + yesterday-vs-daily. 10 cols: name·platform·bar·goal·spend/exp·gap·need/day·yest·daily·edit.
