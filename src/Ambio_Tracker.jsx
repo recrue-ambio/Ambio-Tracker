@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026c";
+const APP_VERSION = "v12/18/2026d";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -12443,13 +12443,23 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // (e.g. "Shining Star Christian Schools - Device Targeting (FBV)" needs the room)
   // Yest widened 84→104: the chip can carry $value + pct + "Nd" (e.g. "$702 156% 2d") and was bleeding
   // into the CTR column; the extra room + the chip trims below keep it inside its own cell.
-  const GRID = "minmax(280px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 84px 90px 68px 76px 76px 62px 118px";
+  // Last column 118→148: the status chip joined ✎ Edit and the ✕, and the three together measure 141px,
+  // so the ✕ was being clipped at the right edge. The 30px comes OFF the name column's MINIMUM (it's the
+  // flex column, so it still soaks up all the spare width on a wide screen — there was slack after the
+  // campaign names) rather than being added to the table, which keeps the overall min width the same.
+  const GRID = "minmax(250px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 84px 90px 68px 76px 76px 62px 148px";
   // 💲 Spend view (Ambio Spend Report / TVsci sync) — same flight table, spend columns only: the quality
   // metrics (CTR/VCR, Clicks, CPM/CPV, the total-Budget column, Freq) are dropped so it's a clean read of
   // pacing vs budget + yesterday-vs-daily. 10 cols: name·platform·bar·goal·spend/exp·gap·need/day·yest·daily·edit.
   // With the freed-up room (the user): a leaner name column shifts Platform + the pacing bar LEFT, and the
   // pacing-bar column is flex-heavy (1.6fr) so the bar itself stretches long across the extra width.
-  const GRID_SPEND = "minmax(260px,1fr) 66px minmax(190px,0.8fr) 92px 140px 84px 84px 104px 84px 118px";
+  // Name column 230→324px (+41%). Measured every cell's real content across all 404 rows: six number
+  // columns were far wider than anything they ever hold — platform 66/40, goal 92/60, gap 84/52,
+  // need/day 84/37, yest 104/44, daily bud 84/36. Trimmed each to its widest realistic value plus a
+  // buffer (a 7-digit goal, a "-$179.64k" gap, the 3-part yest chip) and handed all 94px to the names,
+  // which were truncating at 107px against names needing 258px. Fixed total is unchanged at 708px, so
+  // the table's own min width (1240) still holds and nothing else reflows.
+  const GRID_SPEND = "minmax(324px,1fr) 50px minmax(190px,0.8fr) 76px 140px 70px 66px 92px 66px 148px";
 
   function TableRow({c,disp,pacing,monthlyGoal,flightChart,spendOnly,groupMember}){
     // Per-line TVsci "Mapped from" table (Austin): each mapped source line with its OWN spend (from the cached
@@ -12783,8 +12793,12 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                     : "Weekly impressions vs. clicks trend — click to expand")}
               style={{background:"none",border:"none",padding:0,cursor:"pointer",color:lightMode?"#84cdc4":"#b2cbc8",fontSize:10,fontWeight:700,flexShrink:0,display:"inline-block",transform:rowBreakdownOpen?"rotate(90deg)":"rotate(0deg)",transition:"transform .15s"}}>▸</button>
           )}
+          {/* Hover ALWAYS leads with the full campaign name. The column truncates hard (a 213px name in
+              a 107px cell in 💲 Spend), and this title used to carry only the click hint — so the one
+              hover that could have told you WHICH campaign you were looking at told you nothing. The
+              hint now follows the name, and the name shows even on a row that can't expand. */}
           <span onClick={canExpand?()=>setRowBreakdownOpen(v=>!v):undefined}
-            title={canExpand?(spendOnly?"Click to open the Ambio Spend Report detail":"Click to open the daily/weekly chart"):undefined}
+            title={c.campaignName.trim()+(canExpand?(spendOnly?" — click to open the Ambio Spend Report detail":" — click to open the daily/weekly chart"):"")}
             style={{flex:"1 1 auto",minWidth:0,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",cursor:canExpand?"pointer":"default"}}>{c.campaignName.trim()}</span>
           {!spendOnly&&rowBreakdown&&<span style={{fontSize:9,color:lightMode?"#84cdc4":"#b2cbc8",background:lightMode?"#d5eae2":"#0b302c",borderRadius:3,padding:"0 4px",fontWeight:700,flexShrink:0}}>{rowBreakdown.length}</span>}
         </div>
@@ -12892,8 +12906,21 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           : <span style={{fontSize:11,color:lmTxtD}}>—</span>}
       </div>
 
-      {/* Primary delivery metric — Views (YT), Spend (SEM), or Impressions */}
-      <div title="Served / expected">
+      {/* Primary delivery metric — Views (YT), Spend (SEM), or Impressions.
+          The cell is abbreviated ("$12.7k"), which hides up to ~$50 either way — and on a spend-paced
+          line the dollars ARE the KPI, so the hover gives the figure to the cent (Austin). */}
+      <div title={(()=>{
+        const money = n => "$"+Number(n||0).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+        const count = n => Number(n||0).toLocaleString();
+        const ex = metricKind==="spend" ? money : count;
+        if(!primaryRaw && !(exp>0)) return "Served / expected";
+        const a = ex(primaryRaw||0);
+        const b = (exp!=null&&exp>0) ? ex(exp) : null;
+        const diff = (b && primaryRaw!=null) ? (primaryRaw-exp) : null;
+        return `Served ${a}${primaryLabel&&metricKind!=="spend"?" "+primaryLabel:""}`
+             + (b?`\nExpected by today ${b}`:"")
+             + (diff!=null?`\n${diff>=0?"Ahead":"Behind"} by ${ex(Math.abs(diff))}`:"");
+      })()}>
         {primaryFmt
           ? <div style={{display:"flex",alignItems:"baseline",gap:3,flexWrap:"wrap"}}>
               <span style={{fontSize:14,fontWeight:800,color:lightMode?"#0891b2":"#38bdf8",letterSpacing:"-0.01em"}}>{primaryFmt}</span>
@@ -13465,13 +13492,18 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                       (which would cause the row to lose alignment). */}
                   <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0,paddingRight:hasPrior?10:0,borderRight:hasPrior?`1px solid ${lightMode?"#c4e0d8":"#153632"}`:"none"}}>
                     <span style={{fontSize:9,color:lightMode?"#97bab6":"#8fbfb6",fontWeight:700,textTransform:"uppercase"}}>MTD</span>
-                    <span style={{fontSize:11,color:lightMode?"#0f172a":"#e3edec",fontWeight:700,fontVariantNumeric:"tabular-nums",minWidth:70,textAlign:"right"}}>{parseInt(bLead||0).toLocaleString()}<span style={{color:lightMode?"#97bab6":"#8fbfb6",fontWeight:400,fontSize:9}}> {leadLabel}</span></span>
+                    {/* SPEND LEADS. Ambio paces on dollars, not impressions (Austin: "spend is the main
+                        KPI"), so it sits first and is the biggest figure in the row; impressions, clicks
+                        and CTR/VCR follow as supporting detail. Hover gives the figure to the cent —
+                        the row rounds, and on a $12,688.43 line the pennies still matter at reconcile. */}
+                    <span title={b.spend>0?`MTD spend $${Number(b.spend).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`:"No spend recorded this month"}
+                      style={{fontSize:13,color:b.spend>0?"#f472b6":lmTxtD,fontWeight:800,minWidth:76,textAlign:"right",fontVariantNumeric:"tabular-nums",letterSpacing:"-0.01em"}}>{b.spend>0?`$${Math.round(b.spend).toLocaleString()}`:"—"}</span>
+                    <span style={{fontSize:11,color:lightMode?"#475b58":"#9fb8b5",fontWeight:600,fontVariantNumeric:"tabular-nums",minWidth:70,textAlign:"right"}}>{parseInt(bLead||0).toLocaleString()}<span style={{color:lightMode?"#97bab6":"#8fbfb6",fontWeight:400,fontSize:9}}> {leadLabel}</span></span>
                     <span style={{fontSize:11,color:b.clicks>0?"#c5d8d6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.clicks>0?`${parseInt(b.clicks).toLocaleString()} clk`:"—"}</span>
                     {/* CTV/video lines carry a completion rate (VCR) instead of a meaningful CTR — show it. */}
                     {b.vcr>0
                       ? <span style={{fontSize:11,color:"#afcac7",fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}} title="MTD video completion rate">{Math.round(b.vcr)}% <span style={{color:lightMode?"#97bab6":"#8fbfb6",fontWeight:400,fontSize:9}}>VCR</span></span>
                       : <span style={{fontSize:11,color:b.ctr>0?"#00ffb3":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.ctr>0?`${b.ctr.toFixed(2)}%`:"—"}</span>}
-                    <span style={{fontSize:11,color:b.spend>0?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{b.spend>0?`$${Math.round(b.spend).toLocaleString()}`:"—"}</span>
                   </div>
                   {/* YESTERDAY column — fixed slots same as MTD so values line up
                       vertically across all ad set rows. Renders "—" when there's no
@@ -13479,13 +13511,15 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                   {hasPrior&&(
                     <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
                       <span style={{fontSize:9,color:yestColor,fontWeight:700,textTransform:"uppercase"}}>Yest</span>
-                      <span style={{fontSize:11,color:yestLead!=null?yestColor:lmTxtD,fontWeight:700,fontVariantNumeric:"tabular-nums",minWidth:70,textAlign:"right"}}>
+                      {/* Spend first here too, so the MTD and Yest blocks read in the same order. */}
+                      <span title={(yestSpend!=null&&yestSpend>0)?`Yesterday's spend $${Number(yestSpend).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}`:"No spend yesterday"}
+                        style={{fontSize:13,color:(yestSpend!=null&&yestSpend>0)?"#f472b6":lmTxtD,fontWeight:800,minWidth:76,textAlign:"right",fontVariantNumeric:"tabular-nums",letterSpacing:"-0.01em"}}>{(yestSpend!=null&&yestSpend>0)?`$${Math.round(yestSpend).toLocaleString()}`:"—"}</span>
+                      <span style={{fontSize:11,color:yestLead!=null?yestColor:lmTxtD,fontWeight:600,fontVariantNumeric:"tabular-nums",minWidth:70,textAlign:"right"}}>
                         {yestLead!=null
                           ? <>{yestLead.toLocaleString()}<span style={{color:lightMode?"#97bab6":"#8fbfb6",fontWeight:400,fontSize:9}}> {leadLabel}</span></>
                           : "—"}
                       </span>
                       <span style={{fontSize:11,color:(yestClk!=null&&yestClk>0)?"#c5d8d6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{(yestClk!=null&&yestClk>0)?`${yestClk.toLocaleString()} clk`:"—"}</span>
-                      <span style={{fontSize:11,color:(yestSpend!=null&&yestSpend>0)?"#f472b6":lmTxtD,fontWeight:600,minWidth:55,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{(yestSpend!=null&&yestSpend>0)?`$${Math.round(yestSpend).toLocaleString()}`:"—"}</span>
                     </div>
                   )}
                   {/* Reassign button — opens search modal to move this line to another campaign.
@@ -14072,7 +14106,24 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
                       const cfg=STATUS_CFG[allOff?"off":"paused"];
                       const word=allOff?"OFF":"PAUSED";
                       const all=stopped.length===mem.length;
-                      return <span title={`${stopped.length} of ${mem.length} line${mem.length!==1?"s":""} in this group ${all?"are":"are"} ${allOff?"off":"paused"} — they don't deliver and won't appear in the Quick Check-in`}
+                      // NAME the lines. The count covers every member of the group, including ones the
+                      // current view isn't showing — a not-yet-started flight, or one filtered out — so
+                      // "1/5 OFF" above four ACTIVE rows reads like a contradiction until you can see
+                      // WHICH line it means (Alvernia's 5th is the Doctoral CTV/OTT, off, starting 2/1).
+                      // Trim only what every member shares, NOT everything before the last " - ".
+                      // Alvernia's off line is "Alvernia Grad & Adult (Doctoral) - CTV/OTT" and the group
+                      // also holds an ACTIVE "Alvernia Grad & Adult - CTV/OTT"; shortening both to
+                      // "CTV/OTT" would point at the wrong row. Dropping the common prefix keeps the
+                      // "(Doctoral)" that tells them apart.
+                      const _names=mem.map(c=>String(c.campaignName||""));
+                      let _pre=_names[0]||"";
+                      _names.forEach(n=>{ let i=0; while(i<_pre.length&&i<n.length&&_pre[i]===n[i]) i++; _pre=_pre.slice(0,i); });
+                      _pre=_pre.replace(/[^\s\-–—]*$/,"");          // never cut mid-word
+                      const shortName=c=>{ const n=String(c.campaignName||"");
+                        const s=(n.startsWith(_pre)?n.slice(_pre.length):n).replace(/^[\s\-–—]+/,"").trim();
+                        return s||n; };
+                      const named=stopped.map(shortName).join(", ");
+                      return <span title={`${allOff?"Off":"Paused"}: ${named}`}
                         style={{fontSize:8.5,fontWeight:800,letterSpacing:"0.04em",padding:"3px 6px",borderRadius:4,lineHeight:1,
                                 whiteSpace:"nowrap",border:`1px solid ${cfg.color}66`,color:cfg.color,
                                 background:lightMode?"transparent":cfg.bg,flexShrink:0}}>
