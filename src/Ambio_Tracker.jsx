@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026e";
+const APP_VERSION = "v12/18/2026f";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -12451,8 +12451,12 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // rows: platform 72/40, gap 84/52, need/day 84/37, yest 104/44, daily bud 84/36, CTR 90/66,
   // clicks 68/26, CPM 76/54, budget 76/43, freq 62/11 (freq is "—" on every row today). Each trimmed
   // to its widest real value plus a buffer; GOAL is left at 80 because a 7-digit goal would need ~74.
-  // Fixed total 1152→1002, so the table's min width (1720) is unchanged and nothing else reflows.
-  const GRID = "minmax(400px,1.4fr) 50px 240px 80px 124px 70px 66px 92px 66px 80px 52px 68px 62px 44px 148px";
+  // Fixed total 1152→1002. Name then pulled back 400→324 to match 💲 Spend: at 400 the name's own min
+  // forced the table to ~1786px, pushing every metric so far right that the user couldn't read a name
+  // and its numbers in one eyeful — Spend reads better, so the two views now use the same 324px name
+  // and the bar comes 240→228 (its widest chips measure 215). The table narrows ~88px and the metrics
+  // shift left with it; MIN_W below drops to match so the trim isn't just re-padded back out.
+  const GRID = "minmax(324px,1.4fr) 50px 228px 80px 124px 70px 66px 92px 66px 80px 52px 68px 62px 44px 148px";
   // 💲 Spend view (Ambio Spend Report / TVsci sync) — same flight table, spend columns only: the quality
   // metrics (CTR/VCR, Clicks, CPM/CPV, the total-Budget column, Freq) are dropped so it's a clean read of
   // pacing vs budget + yesterday-vs-daily. 10 cols: name·platform·bar·goal·spend/exp·gap·need/day·yest·daily·edit.
@@ -14150,7 +14154,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
             };
             return (
               <div className="pacing-hscroll">
-              <div style={{minWidth:spendOnly?1240:1720}}>
+              <div style={{minWidth:spendOnly?1240:1660}}>
               <div style={{border:"1px solid "+lmBrd,borderRadius:9,overflow:"visible",background:lmBg}}>
                 <TableHeader spendOnly={spendOnly}/>
                 {!uBuckets.some(b=>b.units.length>0) && <div style={{padding:"16px",textAlign:"center",fontSize:11,color:lmTxtS}}>Nothing at risk right now — toggle off “At risk only” to see all.</div>}
@@ -14182,7 +14186,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           }
           return (
             <div className="pacing-hscroll">
-            <div style={{minWidth:spendOnly?1240:1720}}>
+            <div style={{minWidth:spendOnly?1240:1660}}>
             <div style={{border:"1px solid "+lmBrd,borderRadius:9,overflow:"visible",background:lmBg}}>
               <TableHeader spendOnly={spendOnly}/>
               {!buckets.some(b=>b.rows.length>0) && <div style={{padding:"16px",textAlign:"center",fontSize:11,color:lmTxtS}}>Nothing at risk right now — everything's on pace or hit. Toggle off “At risk only” to see all.</div>}
