@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/24/2026b";
+const APP_VERSION = "v12/24/2026c";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -12886,7 +12886,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
             if(_src.length < 2) return null;
             return <span
               title={_src.length+" spend report lines feed this campaign — open the row to check them:  "+_src.join("  ·  ")}
-              style={{fontSize:10,lineHeight:"14px",color:lightMode?"#3a2606":"#1a1206",background:"#f59e0b",border:"1px solid "+(lightMode?"#b45309":"#fbbf24"),borderRadius:4,padding:"0 5px",fontWeight:800,flexShrink:0,cursor:"help",fontVariantNumeric:"tabular-nums"}}>{_src.length}</span>;
+              style={{fontSize:10,lineHeight:"14px",color:lightMode?"#b45309":"#fbbf24",background:lightMode?"#fef6e3":"#2a2008",border:"1px solid "+(lightMode?"#f3dca8":"#5c4a1a"),borderRadius:4,padding:"0 5px",fontWeight:700,flexShrink:0,cursor:"help",fontVariantNumeric:"tabular-nums"}}>{_src.length}</span>;
           })()}
         </div>
         <div style={{display:"flex",alignItems:"center",gap:6,overflow:"hidden",paddingRight:70}}>

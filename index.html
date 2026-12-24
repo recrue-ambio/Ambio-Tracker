@@ -4,7 +4,15 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Ambio Campaign Tracker</title>
-  <script src="https://alcdn.msauth.net/browser/2.38.4/js/msal-browser.min.js"></script>
+  <!-- No Microsoft MSAL script here on purpose. It used to load msal-browser 2.38.4 from
+       alcdn.msauth.net as a plain <head> script, which blocked first paint on EVERY load while it
+       waited on Microsoft's CDN. That URL now answers 404 — as does every other version and the
+       alcdn.msftauth.net mirror — so window.msal was never defined and the Outlook calendar sign-in
+       has been dead for a while; the half second was spent downloading an error page. The tracker
+       degrades gracefully (getMsalApp returns null when window.msal is missing), so nothing else
+       changes. To bring Outlook back, add it again WITH defer from a CDN that serves it, e.g.
+       https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.4/lib/msal-browser.min.js
+       (Austin, 12/24). -->
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #061614; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
