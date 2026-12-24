@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/24/2026a";
+const APP_VERSION = "v12/24/2026b";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -12876,6 +12876,18 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
             title={c.campaignName.trim()+(canExpand?(spendOnly?" — click to open the Ambio Spend Report detail":" — click to open the daily/weekly chart"):"")}
             style={{flex:"1 1 auto",minWidth:0,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",cursor:canExpand?"pointer":"default"}}>{c.campaignName.trim()}</span>
           {!spendOnly&&rowBreakdown&&<span style={{fontSize:9,color:lightMode?"#84cdc4":"#b2cbc8",background:lightMode?"#d5eae2":"#0b302c",borderRadius:3,padding:"0 4px",fontWeight:700,flexShrink:0}}>{rowBreakdown.length}</span>}
+          {/* 💲 SPEND view: same little count, but of the TVsci SOURCE LINES feeding this campaign, and only
+              when there is more than one. One line is the normal case and needs no badge; two or more means
+              the total is a roll-up, which is exactly where a mismap hides (BLC lines sitting on Eckerd, an
+              "ODU Graduate" line on the "ODU (OOS)" campaign). The title lists them so a wrong one is
+              readable without opening the row (Austin, 12/24). */}
+          {spendOnly&&(()=>{
+            const _src = tvsciNamesByCamp[String(c.id)] || [];
+            if(_src.length < 2) return null;
+            return <span
+              title={_src.length+" spend report lines feed this campaign — open the row to check them:  "+_src.join("  ·  ")}
+              style={{fontSize:10,lineHeight:"14px",color:lightMode?"#3a2606":"#1a1206",background:"#f59e0b",border:"1px solid "+(lightMode?"#b45309":"#fbbf24"),borderRadius:4,padding:"0 5px",fontWeight:800,flexShrink:0,cursor:"help",fontVariantNumeric:"tabular-nums"}}>{_src.length}</span>;
+          })()}
         </div>
         <div style={{display:"flex",alignItems:"center",gap:6,overflow:"hidden",paddingRight:70}}>
           {/* Full flight dates "M/D/YY - M/D/YY" (the user) — start neutral, END colour-coded by
