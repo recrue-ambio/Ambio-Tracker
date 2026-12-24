@@ -46,7 +46,7 @@ const localStorage = (function(real){
 
 // Tracker build version — shown in a small footer badge so Austin can confirm which build is live. BUMP this
 // on every deploy (next letter same day, next date otherwise).
-const APP_VERSION = "v12/18/2026f";
+const APP_VERSION = "v12/24/2026a";
 const STORAGE_KEY = "campaign-tracker-v3";
 const ZEUS_KEY = "campaign-tracker-zeus";
 const EXPORT_KEY = "campaign-tracker-last-export";
@@ -100,6 +100,58 @@ const MONTH_RESET_KEY = "campaign-tracker-last-month-reset"; // "YYYY-MM" of the
 const MONTHLY_BACKUP_KEY = "campaign-tracker-monthly-backups"; // {"YYYY-MM":{savedAt, campaigns:[...closing snapshot]}}
 const BACKUP_CFG_KEY = "campaign-tracker-backup-cfg"; // {enabled, lastBackupDate:"YYYY-MM-DD", lastBackupAt, folderName, method}
 const ARCHIVE_DAYS = 5;
+
+// ── Record-level change tracking (groundwork for the shared multi-CM store) ───────────────────
+// Ambio's saves have always been whole-book: one campaign edit rewrote the ENTIRE array under
+// STORAGE_KEY. Fine for one person, fatal for two — whoever saves last writes their copy of the
+// book over the other's, silently, including campaigns they never opened. These helpers are the
+// foundation of the fix. The blob below is still written exactly as before, so every existing read
+// path keeps parsing the same keys and the ON-DISK FORMAT IS UNCHANGED; what's new is a journal of
+// which RECORD ids actually moved. The shared tier drains that journal and pushes only those rows,
+// so two CMs working different clients never touch the same row.
+const SYNC_JOURNAL_KEY = "campaign-tracker-sync-journal"; // [{kind,id,op,at}] oldest-first, one entry per kind+id
+const JOURNAL_MAX = 2000;
+// Diff two record arrays by id. React's immutable updates leave untouched rows pointing at the SAME
+// object, so a reference check settles most of the book for free and the deep compare only runs on rows
+// whose reference actually moved. Ids come back as strings — campaign ids are numeric today and become
+// UUIDs later, and string keys survive both.
+function diffRecords(prev, next){
+  const changed=[], removed=[];
+  const pm=new Map();
+  (Array.isArray(prev)?prev:[]).forEach(r=>{ if(r && r.id!=null) pm.set(String(r.id), r); });
+  const seen=new Set();
+  (Array.isArray(next)?next:[]).forEach(r=>{
+    if(!r || r.id==null) return;
+    const id=String(r.id); seen.add(id);
+    const p=pm.get(id);
+    if(p===r) return;                                 // same object — untouched this render
+    if(p===undefined){ changed.push(id); return; }     // brand-new record
+    try{ if(JSON.stringify(p)!==JSON.stringify(r)) changed.push(id); }catch(e){ changed.push(id); }
+  });
+  pm.forEach((_v,id)=>{ if(!seen.has(id)) removed.push(id); });
+  return { changed, removed };
+}
+// Append to the journal, collapsed to the newest entry per kind+id so an afternoon spent on one campaign
+// leaves ONE row to push, not hundreds. Never throws — a journal failure must never break an actual save.
+function journalRecords(kind, changed, removed){
+  try{
+    const ch=changed||[], rm=removed||[];
+    if(!ch.length && !rm.length) return;
+    const at=Date.now();
+    const raw=JSON.parse(localStorage.getItem(SYNC_JOURNAL_KEY)||"[]");
+    const out=Array.isArray(raw)?raw:[];
+    ch.forEach(id=>out.push({kind,id,op:"put",at}));
+    rm.forEach(id=>out.push({kind,id,op:"del",at}));
+    const seen=new Set(), collapsed=[];
+    for(let i=out.length-1;i>=0;i--){ const e=out[i]; if(!e) continue; const k=e.kind+"|"+e.id; if(seen.has(k)) continue; seen.add(k); collapsed.push(e); }
+    collapsed.reverse();
+    localStorage.setItem(SYNC_JOURNAL_KEY, JSON.stringify(collapsed.slice(-JOURNAL_MAX)));
+  }catch(e){}
+}
+// Dev/verification helper — read the pending journal from the console or the Browser pane without
+// digging through IndexedDB by hand. Returns oldest-first entries as [{kind,id,op,at}].
+function readSyncJournal(){ try{ const j=JSON.parse(localStorage.getItem(SYNC_JOURNAL_KEY)||"[]"); return Array.isArray(j)?j:[]; }catch(e){ return []; } }
+if(typeof window!=="undefined"){ try{ window.__ambioJournal = readSyncJournal; }catch(e){} }
 
 // ── Auto-backup file plumbing (File System Access API + Downloads fallback) ────────────────
 // The File System Access API (Chrome/Edge, secure context incl. localhost) lets the user grant
@@ -987,7 +1039,14 @@ function pickTvsciSpendRows(rows){
 function tvsciTermRange(name){
   const m = String(name||"").match(/\(([^)]*?)(\d{2})\)/);   // first "(..NN)" group, NN = 2-digit year
   if(!m) return null;
-  const tag = m[1].toLowerCase(), yr = 2000 + parseInt(m[2],10);
+  const tag = (m[1] + m[2]).toLowerCase();
+  // A SPLIT ACADEMIC YEAR is ONE term, named by the year it STARTS: "(W26/27)" is Winter 26/27, which begins
+  // Dec 2026 — not Nov 2027. The old read took the two digits touching the closing paren, so it got 27 and built a 2027–28
+  // window, dropped all four Duquesne lines out of counted spend and flashed "WINTER26 vs WINTER26" on a
+  // mapping that was perfectly correct (Austin, 12/23). ONLY a trailing "NN/NN" or "NN-NN" is read this way;
+  // every other tag shape resolves exactly as it did before.
+  const span = tag.match(/(\d{2})\s*[\/\-]\s*\d{2}\s*$/);
+  const yr = 2000 + parseInt(span ? span[1] : m[2], 10);
   // Pick the LAST season token in the tag so "(SP/SU26)" reads as summer (its later edge).
   let season = null;
   for(const t of tag.split(/[^a-z]+/)){
@@ -1116,7 +1175,14 @@ function acronymOf(name){
 }
 // The leading client token of a name, alpha-only + UPPER, cut at the first " - "/" – "/"(". "MSMU (W26) - Video
 // RT" → "MSMU". Used to test whether a file names a school by INITIALS.
-function _leadTok(s){ return String(s||"").split(/\s*[-–(]/)[0].replace(/[^A-Za-z]/g,"").toUpperCase(); }
+function _leadTok(s){
+  // Strip a TRAILING season/term code before reducing to letters. "ND F26" was becoming "NDF", so a file that
+  // abbreviates the school never matched its spelled-out campaign ("Notre Dame" -> "ND") and every remembered
+  // ND row scored 0 on name agreement and came back for review on every drop (Austin, 12/23).
+  const head = String(s||"").split(/\s*[-–(]/)[0]
+    .replace(/\s+(?:fall|winter|summer|spring|fa|wi|su|sp|f|w)\s*['’]?\s*\d{2,4}\s*$/i, "");
+  return head.replace(/[^A-Za-z]/g,"").toUpperCase();
+}
 // Does the short literal `lit` (e.g. "MSMU" lifted from a file name) read as the INITIALS of client `fullRaw`
 // (e.g. "Mount St. Mary's")? Tolerates a possessive 's (Mary's → Mary, no stray S), stop-words (of/the/and),
 // and a trailing INSTITUTION initial — the file's "MSMU" carries the U for University that the tracker name
@@ -19637,7 +19703,14 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     if(ambiguousMatch[i]) return true;
     const isMem = memoryMap[i]!=null && String(memoryMap[i])===String(id);
     const fileLabel = fileRows && fileRows[i] ? getCampName(fileRows[i], fileSource) : "";
-    if(isMem) return termConflict(fileLabel, camp.campaignName) || nameAgreement(fileLabel, camp.campaignName) <= 0;  // trust it unless a season clash or total mismatch
+    // A REMEMBERED mapping is a decision Austin already made by hand, so the only thing that un-trusts it is
+    // the names sharing NOTHING (a truly mis-saved row). The season test is deliberately NOT consulted here:
+    // it flagged correct mappings forever (Manor flies 11/19/26-5/19/27 under a "- Fall 2026 -" name, so a
+    // "(W26)" row read as a clash on every drop) and the rows it caught were already handled twice over — the
+    // off-season badge still shows on the row itself, and countedTvsciSpendRows already keeps that spend out
+    // of the total. Flagging them a third time was just noise in the count (Austin, 12/23: "I don't want more
+    // campaigns flagged ... I can just move the metrics to another line item. I manually map these too").
+    if(isMem) return nameAgreement(fileLabel, camp.campaignName) <= 0;  // trust the saved mapping unless the names share nothing
     return true;   // a fresh (unsaved) auto-match — surface it so the spend gets confirmed + saved
   }
 
@@ -28168,9 +28241,23 @@ function AppInner() {
     }
   }
 
-  useEffect(()=>{ try { localStorage.setItem(STORAGE_KEY,JSON.stringify(campaigns)); setSaved(true); setSaveError(false); setTimeout(()=>setSaved(false),1400); } catch(e){ console.error(e); setSaveError(true); } },[campaigns]);
-  useEffect(()=>{ try { localStorage.setItem(REMINDERS_KEY,JSON.stringify(reminders)); } catch(e){ console.error(e); setSaveError(true); } },[reminders]); // reminders are precious — surface a failed save too
-  useEffect(()=>{ try { localStorage.setItem(ARCHIVE_KEY,JSON.stringify(archive)); } catch(e){ console.error(e); setSaveError(true); } },[archive]);
+  // ── Per-record save tracking ──────────────────────────────────────────────────────────────
+  // Each save still writes the whole blob (unchanged on-disk format), then records WHICH rows moved.
+  // The refs hold the last SUCCESSFULLY-persisted array: when a write throws (quota full), the ref is
+  // deliberately left stale so the next good save journals the accumulated delta rather than losing it.
+  const _prevCampaignsRef = useRef(campaigns);
+  const _prevRemindersRef = useRef(reminders);
+  const _prevArchiveRef   = useRef(archive);
+  const _prevActivityRef  = useRef(activityLog);
+
+  useEffect(()=>{ try { localStorage.setItem(STORAGE_KEY,JSON.stringify(campaigns)); const _d=diffRecords(_prevCampaignsRef.current,campaigns); _prevCampaignsRef.current=campaigns; journalRecords("campaign",_d.changed,_d.removed); setSaved(true); setSaveError(false); setTimeout(()=>setSaved(false),1400); } catch(e){ console.error(e); setSaveError(true); } },[campaigns]);
+  useEffect(()=>{ try { localStorage.setItem(REMINDERS_KEY,JSON.stringify(reminders)); const _d=diffRecords(_prevRemindersRef.current,reminders); _prevRemindersRef.current=reminders; journalRecords("reminder",_d.changed,_d.removed); } catch(e){ console.error(e); setSaveError(true); } },[reminders]); // reminders are precious — surface a failed save too
+  useEffect(()=>{ try { localStorage.setItem(ARCHIVE_KEY,JSON.stringify(archive)); const _d=diffRecords(_prevArchiveRef.current,archive); _prevArchiveRef.current=archive; journalRecords("archive",_d.changed,_d.removed); } catch(e){ console.error(e); setSaveError(true); } },[archive]);
+  // Activity log journals CHANGES ONLY, never removals. addLog writes the blob itself at each call site,
+  // and the list is capped at MAX_LOG_ENTRIES — so entries falling off the bottom are a local display trim,
+  // not a delete anyone made. Pushing those as deletes would erase real history from the shared feed, which
+  // is the one thing both CMs have to be able to trust.
+  useEffect(()=>{ const _d=diffRecords(_prevActivityRef.current,activityLog); _prevActivityRef.current=activityLog; journalRecords("activity",_d.changed,[]); },[activityLog]);
   // PROACTIVE storage-health gauge — warn BEFORE the ~5MB browser cap so saves never start silently
   // failing. localStorage is UTF-16 (~2 bytes/char); ~2.6M chars is the practical danger line, so this is
   // the fraction of that. Recomputed when the big data changes.
